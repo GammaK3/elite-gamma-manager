@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+
 type AppSidebarProps = {
   activePath: string;
   darkMode: boolean;
@@ -42,7 +44,7 @@ export default function AppSidebar({
           collapsed ? "w-[270px] px-5 lg:w-[76px] lg:px-3" : "w-[270px] px-5 lg:w-[245px]"
         } ${mobileOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"}`}
       >
-        <a
+        <Link
           href="/"
           onClick={onCloseMobile}
           title="ELITE GAMMA — Dashboard"
@@ -57,7 +59,7 @@ export default function AppSidebar({
             </strong>
             <small className="text-[9px] tracking-[2px] text-[#9297A3]">BUSINESS MANAGER</small>
           </span>
-        </a>
+        </Link>
 
         <p className={`mb-3 mt-10 px-3 text-[10px] font-bold tracking-[1.7px] text-[#9CA1AC] ${collapsed ? "lg:hidden" : ""}`}>
           MENÚ PRINCIPAL
@@ -67,7 +69,7 @@ export default function AppSidebar({
           {navigation.map((item) => {
             const active = item.path === activePath;
             return (
-              <a
+              <Link
                 key={item.label}
                 href={item.href}
                 title={collapsed ? item.label : undefined}
@@ -84,7 +86,7 @@ export default function AppSidebar({
                 <span className="w-5 shrink-0 text-center text-base">{item.icon}</span>
                 <span className={collapsed ? "lg:hidden" : ""}>{item.label}</span>
                 {active && <span className={`ml-auto h-1.5 w-1.5 rounded-full bg-[#F39A38] ${collapsed ? "lg:hidden" : ""}`} />}
-              </a>
+              </Link>
             );
           })}
         </nav>
@@ -92,7 +94,7 @@ export default function AppSidebar({
         <p className={`mb-3 mt-9 px-3 text-[10px] font-bold tracking-[1.7px] text-[#9CA1AC] ${collapsed ? "lg:hidden" : ""}`}>
           SISTEMA
         </p>
-        <a
+        <Link
           href="/configuracion"
           onClick={onCloseMobile}
           title={collapsed ? "Configuración" : undefined}
@@ -102,7 +104,7 @@ export default function AppSidebar({
           <span className="w-5 shrink-0 text-center">⚙</span>
           <span className={collapsed ? "lg:hidden" : ""}>Configuración</span>
           {activePath === "/configuracion" && <span className={`ml-auto h-1.5 w-1.5 rounded-full bg-[#F39A38] ${collapsed ? "lg:hidden" : ""}`} />}
-        </a>
+        </Link>
 
         <div className={`mt-auto rounded-xl p-4 ${darkMode ? "bg-[#202938]" : "bg-[#F6F7F9]"} ${collapsed ? "lg:hidden" : ""}`}>
           <p className={`text-[11px] font-semibold ${muted}`}>Panel de gestión</p>

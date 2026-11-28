@@ -8,7 +8,10 @@ import {
   type FormEvent,
 } from "react";
 import { createClient } from "@/lib/supabase/client";
+import type { Database } from "@/lib/supabase/database";
 import { useDarkMode } from "@/lib/use-dark-mode";
+
+type FifoProductBalance = Database["public"]["Views"]["inventory_fifo_product_balances"]["Row"];
 
 type Brand = { id: string; name: string };
 type Category = { id: string; name: string };
@@ -78,6 +81,7 @@ export default function ProductosPage() {
   const darkMode = useDarkMode();
   const [businessId, setBusinessId] = useState("");
   const [products, setProducts] = useState<Product[]>([]);
+  const [fifoBalances, setFifoBalances] = useState<FifoProductBalance[]>([]);
   const [brands, setBrands] = useState<Brand[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState(true);
@@ -114,7 +118,7 @@ export default function ProductosPage() {
       if (businessError) throw new Error(businessError.message);
       if (!business) throw new Error("No encontramos un negocio asociado a tu cuenta.");
 
-      const [productsResult, brandsResult, categoriesResult, stockResult] = await Promise.all([
+      const [productsResult, brandsResult, categoriesResult, stockResult, fifoResult] = await Promise.all([
         supabase.from("products").select(`
           id, sku, name, model_name, color, manufacturer_sku, description,
           brand_id, category_id, cost_price, sale_price, offer_price,
@@ -124,12 +128,14 @@ export default function ProductosPage() {
         supabase.from("brands").select("id, name").eq("business_id", business.id).order("name"),
         supabase.from("categories").select("id, name").eq("business_id", business.id).order("name"),
         supabase.from("product_stock").select("product_id, stock_quantity").eq("business_id", business.id),
+        supabase.from("inventory_fifo_product_balances").select("business_id,product_id,product_name,stock_quantity,layer_quantity,quantity_difference,valued_quantity,inventory_value_pen,pending_quantity,pending_candidate_value_pen,unknown_pending_quantity").eq("business_id", business.id),
       ]);
 
       if (productsResult.error) throw new Error(productsResult.error.message);
       if (brandsResult.error) throw new Error(brandsResult.error.message);
       if (categoriesResult.error) throw new Error(categoriesResult.error.message);
       if (stockResult.error) throw new Error(stockResult.error.message);
+      if (fifoResult.error) throw new Error(fifoResult.error.message);
 
       const stockMap = new Map((stockResult.data ?? []).map((item) => [item.product_id, Number(item.stock_quantity)]));
       const loaded: Product[] = (productsResult.data ?? []).map((p) => ({
@@ -143,6 +149,7 @@ export default function ProductosPage() {
       return {
         businessId: business.id,
         products: loaded,
+        fifoBalances: (fifoResult.data ?? []).filter((balance) => loaded.some((product) => product.id === balance.product_id)) as FifoProductBalance[],
         brands: brandsResult.data ?? [],
         categories: categoriesResult.data ?? [],
       };
@@ -154,6 +161,7 @@ export default function ProductosPage() {
   const applyData = useCallback((data: Awaited<ReturnType<typeof fetchData>>) => {
     setBusinessId(data.businessId);
     setProducts(data.products);
+    setFifoBalances(data.fifoBalances);
     setBrands(data.brands);
     setCategories(data.categories);
   }, []);
@@ -246,9 +254,11 @@ export default function ProductosPage() {
   ].filter(Boolean).length;
 
   const totalUnits = products.reduce((sum, p) => sum + p.stock_quantity, 0);
-  const inventoryValue = products.reduce((sum, p) => sum + p.stock_quantity * p.cost_price, 0);
+  const inventoryValue = fifoBalances.reduce((sum, balance) => sum + Number(balance.inventory_value_pen ?? 0), 0);
+  const pendingCostUnits = fifoBalances.reduce((sum, balance) => sum + Number(balance.pending_quantity ?? 0), 0);
+  const unknownCostUnits = fifoBalances.reduce((sum, balance) => sum + Number(balance.unknown_pending_quantity ?? 0), 0);
+  const pendingCandidateValue = fifoBalances.reduce((sum, balance) => sum + Number(balance.pending_candidate_value_pen ?? 0), 0);
   const pendingInventory = products.filter((p) => p.inventory_status !== "verified").length;
-  const pendingCosts = products.filter((p) => p.cost_status !== "verified" && p.cost_status !== "documented").length;
 
   function updateField(field: keyof ProductForm, value: string) {
     setForm((current) => ({ ...current, [field]: value }));
@@ -390,8 +400,13 @@ export default function ProductosPage() {
               { label: "Productos activos", value: products.length, sub: "Variantes registradas" },
               { label: "Unidades en stock", value: totalUnits, sub: "Según movimientos" },
               { label: "Inventario pendiente", value: pendingInventory, sub: "Requieren conteo" },
-              { label: "Valor a costo histórico", value: money(inventoryValue), sub: `${pendingCosts} productos con costo por revisar` },
+              { label: "Valor FIFO confirmado", value: money(inventoryValue), sub: `${fifoBalances.reduce((sum, balance) => sum + Number(balance.valued_quantity ?? 0), 0)} unidades con costo respaldado` },
             ].map((m) => <div key={m.label} className={`rounded-xl border p-5 ${surface}`}><p className={`text-xs ${muted}`}>{m.label}</p><p className={`mt-4 text-2xl font-bold ${title}`}>{m.value}</p><p className={`mt-1 text-[11px] ${muted}`}>{m.sub}</p></div>)}
+          </section>}
+          {!showArchived && pendingCostUnits > 0 && <section className={`mb-6 grid gap-3 rounded-xl border p-4 text-xs sm:grid-cols-3 ${surface} ${muted}`}>
+            <p>{pendingCostUnits} unidades con costo pendiente de revisión.</p>
+            <p>{unknownCostUnits > 0 ? `${unknownCostUnits} unidades sin costo asignado.` : `Importe provisional pendiente: ${money(pendingCandidateValue)}.`}</p>
+            <p>El costo histórico del catálogo sigue disponible como referencia y no sustituye el costo FIFO.</p>
           </section>}
 
           {/* FORMULARIO */}
@@ -410,7 +425,7 @@ export default function ProductosPage() {
                 <label className={`text-xs font-semibold ${title}`}>Descripción<input value={form.description} onChange={(e) => updateField("description", e.target.value)} className={`${field} mt-2`} /></label>
               </div>
               <div className={`border-t pt-5 ${darkMode ? "border-[#354153]" : "border-[#EAECF0]"}`}><h4 className={`mb-4 text-sm font-bold ${title}`}>Precios y costos (S/)</h4><div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                <label className={`text-xs font-semibold ${title}`}>Costo histórico<input type="number" min="0" step="0.01" value={form.cost_price} onChange={(e) => updateField("cost_price", e.target.value)} className={`${field} mt-2`} /></label>
+                <label className={`text-xs font-semibold ${title}`}>Costo de referencia del catálogo<input type="number" min="0" step="0.01" value={form.cost_price} onChange={(e) => updateField("cost_price", e.target.value)} className={`${field} mt-2`} /><span className={`mt-1 block text-[10px] font-normal ${muted}`}>No sustituye el costo FIFO del inventario ni el costo de ventas.</span></label>
                 <label className={`text-xs font-semibold ${title}`}>Precio publicado<input type="number" min="0" step="0.01" value={form.sale_price} onChange={(e) => updateField("sale_price", e.target.value)} className={`${field} mt-2`} /></label>
                 <label className={`text-xs font-semibold ${title}`}>Precio objetivo<input type="number" min="0" step="0.01" value={form.offer_price} onChange={(e) => updateField("offer_price", e.target.value)} className={`${field} mt-2`} /></label>
                 <label className={`text-xs font-semibold ${title}`}>Mínimo interno<input type="number" min="0" step="0.01" value={form.min_sale_price} onChange={(e) => updateField("min_sale_price", e.target.value)} className={`${field} mt-2`} /></label>
@@ -445,10 +460,10 @@ export default function ProductosPage() {
                 </div>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <label className={`text-[11px] font-semibold sm:col-span-2 ${muted}`}>Buscar producto<input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Nombre, SKU, modelo o color..." className={`${field} mt-1.5`} /></label>
-                  <label className={`text-[11px] font-semibold sm:col-span-2 ${muted}`}>Filtrar precio por<select value={priceBasis} onChange={(e) => setPriceBasis(e.target.value)} className={`${field} mt-1.5`}><option value="sale">Precio publicado</option><option value="cost">Costo</option><option value="target">Precio objetivo</option><option value="minimum">Precio mínimo interno</option><option value="margin">Margen bruto unitario</option></select></label>
+                  <label className={`text-[11px] font-semibold sm:col-span-2 ${muted}`}>Filtrar precio por<select value={priceBasis} onChange={(e) => setPriceBasis(e.target.value)} className={`${field} mt-1.5`}><option value="sale">Precio publicado</option><option value="cost">Costo de catálogo</option><option value="target">Precio objetivo</option><option value="minimum">Precio mínimo interno</option><option value="margin">Margen referencial vs. costo de catálogo</option></select></label>
                   <label className={`text-[11px] font-semibold ${muted}`}>Precio desde (S/)<input type="number" min="0" step="0.01" value={minPrice} onChange={(e) => setMinPrice(e.target.value)} placeholder="Sin mínimo" className={`${field} mt-1.5`} /></label>
                   <label className={`text-[11px] font-semibold ${muted}`}>Precio hasta (S/)<input type="number" min="0" step="0.01" value={maxPrice} onChange={(e) => setMaxPrice(e.target.value)} placeholder="Sin máximo" className={`${field} mt-1.5`} /></label>
-                  <label className={`text-[11px] font-semibold ${muted}`}>Ordenar por<select value={sortBy} onChange={(e) => setSortBy(e.target.value)} className={`${field} mt-1.5`}><option value="name">Nombre</option><option value="stock">Stock</option><option value="sale">Precio publicado</option><option value="cost">Costo</option><option value="margin">Margen bruto unitario</option></select></label>
+                  <label className={`text-[11px] font-semibold ${muted}`}>Ordenar por<select value={sortBy} onChange={(e) => setSortBy(e.target.value)} className={`${field} mt-1.5`}><option value="name">Nombre</option><option value="stock">Stock</option><option value="sale">Precio publicado</option><option value="cost">Costo de catálogo</option><option value="margin">Margen referencial vs. catálogo</option></select></label>
                   <label className={`text-[11px] font-semibold ${muted}`}>Dirección<select value={sortDirection} onChange={(e) => setSortDirection(e.target.value)} className={`${field} mt-1.5`}><option value="asc">Ascendente</option><option value="desc">Descendente</option></select></label>
                 </div>
               </div>
@@ -464,7 +479,7 @@ export default function ProductosPage() {
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-inherit px-5 py-4"><div><h3 className={`text-sm font-bold ${title}`}>{showArchived ? "Productos archivados" : "Productos registrados"}</h3><p className={`mt-1 text-xs ${muted}`}>{filteredProducts.length} resultados de {products.length}</p></div><button onClick={() => void refreshData()} type="button" className={`rounded-lg border px-3 py-2 text-xs font-medium ${surface}`}>↻ Actualizar</button></div>
             {loading ? <div className={`p-12 text-center text-sm ${muted}`}>Cargando productos...</div> : filteredProducts.length === 0 ? <div className="p-12 text-center"><p className={`text-sm font-semibold ${title}`}>No encontramos productos.</p><p className={`mt-2 text-xs ${muted}`}>Prueba otros filtros o registra un producto nuevo.</p></div> :
               <div className="overflow-x-auto"><table className="w-full min-w-[1250px] text-left"><thead><tr className={`border-b text-[10px] uppercase tracking-wider ${darkMode ? "border-[#354153] text-[#A0ABBC]" : "border-[#EAECF0] text-[#9297A3]"}`}>
-                <th className="px-5 py-4">Producto</th><th className="px-3 py-4">SKU</th><th className="px-3 py-4">Costo</th><th className="px-3 py-4">Publicado</th><th className="px-3 py-4">Objetivo</th><th className="px-3 py-4">Mínimo</th><th className="px-3 py-4">Stock</th><th className="px-3 py-4">Condición</th><th className="px-3 py-4">Validación</th><th className="px-5 py-4">Acciones</th>
+                <th className="px-5 py-4">Producto</th><th className="px-3 py-4">SKU</th><th className="px-3 py-4">Costo catálogo</th><th className="px-3 py-4">Publicado</th><th className="px-3 py-4">Objetivo</th><th className="px-3 py-4">Mínimo</th><th className="px-3 py-4">Stock</th><th className="px-3 py-4">Condición</th><th className="px-3 py-4">Validación</th><th className="px-5 py-4">Acciones</th>
               </tr></thead><tbody>{filteredProducts.map((p) => {
                 const brand = brands.find((b) => b.id === p.brand_id);
                 const category = categories.find((c) => c.id === p.category_id);
@@ -474,7 +489,7 @@ export default function ProductosPage() {
                   <td className={`px-3 py-4 text-xs ${muted}`}>{p.sku ?? "—"}</td>
                   <td className={`px-3 py-4 text-xs ${title}`}>{money(p.cost_price)}<p className={`mt-1 text-[10px] ${p.cost_status === "verified" ? "text-green-500" : "text-amber-500"}`}>{p.cost_status === "verified" ? "Verificado" : p.cost_status === "documented" ? "Documentado" : "Por revisar"}</p></td>
                   <td className={`px-3 py-4 text-xs ${title}`}>{money(p.sale_price)}</td>
-                  <td className={`px-3 py-4 text-xs ${title}`}>{money(p.offer_price)}{targetBelowCost && <p className="mt-1 text-[10px] text-red-500">Bajo costo</p>}</td>
+                  <td className={`px-3 py-4 text-xs ${title}`}>{money(p.offer_price)}{targetBelowCost && <p className="mt-1 text-[10px] text-red-500">Bajo costo catálogo</p>}</td>
                   <td className={`px-3 py-4 text-xs ${title}`}>{p.min_sale_price === null ? "—" : money(p.min_sale_price)}</td>
                   <td className={`px-3 py-4 text-sm font-bold ${title}`}>{p.stock_quantity}<p className={`mt-1 text-[10px] ${muted}`}>Mín.: {p.minimum_stock}</p></td>
                   <td className={`px-3 py-4 text-xs ${muted}`}>{conditionLabel(p.condition_status)}</td>

@@ -4,10 +4,12 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type FormEvent,
 } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { useDarkMode } from "@/lib/use-dark-mode";
 
 type Customer = {
   id: string;
@@ -55,7 +57,7 @@ type SaleItem = {
   product_id: string;
   quantity: number;
   unit_price: number | string;
-  unit_cost_snapshot: number | string;
+  unit_cost_snapshot: number | string | null;
   discount_amount: number | string;
   product_name_snapshot: string | null;
   sku_snapshot: string | null;
@@ -93,6 +95,13 @@ type Delivery = {
   notes: string | null;
 };
 
+type SaleDetailsState = {
+  saleId: string;
+  items: SaleItem[];
+  payments: Payment[];
+  delivery: Delivery | null;
+};
+
 type CashAccount = {
   id: string;
   name: string;
@@ -123,11 +132,6 @@ type DeliveryForm = {
 
 const emptyCustomerForm: CustomerForm = {
   full_name: "", phone: "", email: "", address: "", district: "", notes: "",
-};
-
-const emptyDeliveryForm: DeliveryForm = {
-  recipient_name: "", recipient_phone: "", delivery_address: "",
-  address_reference: "", delivery_cost: "", notes: "",
 };
 
 const saleFilters: { value: SaleFilter; label: string }[] = [
@@ -204,6 +208,23 @@ function channelLabel(channel: string) {
   return labels[channel] ?? channel;
 }
 
+function filterSales(
+  sales: Sale[],
+  customers: Customer[],
+  filter: SaleFilter,
+  search: string
+) {
+  const term = search.trim().toLowerCase();
+  return sales.filter((sale) => {
+    if (filter === "active" && sale.status === "cancelled") return false;
+    if (filter !== "all" && filter !== "active" && sale.status !== filter) return false;
+    if (!term) return true;
+    const customer = customers.find((item) => item.id === sale.customer_id);
+    return [sale.sale_number ?? "", customer?.full_name ?? "", customer?.phone ?? "", channelLabel(sale.channel)]
+      .join(" ").toLowerCase().includes(term);
+  });
+}
+
 function statusClasses(status: string, darkMode: boolean) {
   const base = "inline-flex items-center rounded-full border px-2.5 py-1 text-[10px] font-semibold";
   if (status === "delivered" || status === "paid") {
@@ -219,7 +240,7 @@ function statusClasses(status: string, darkMode: boolean) {
 }
 
 export default function VentasPage() {
-  const [darkMode, setDarkMode] = useState(false);
+  const darkMode = useDarkMode();
   const [businessId, setBusinessId] = useState("");
   const [businessName, setBusinessName] = useState("ELITE GAMMA");
   const [sales, setSales] = useState<Sale[]>([]);
@@ -227,16 +248,13 @@ export default function VentasPage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [cashAccounts, setCashAccounts] = useState<CashAccount[]>([]);
   const [selectedSaleId, setSelectedSaleId] = useState("");
-  const [saleItems, setSaleItems] = useState<SaleItem[]>([]);
-  const [payments, setPayments] = useState<Payment[]>([]);
-  const [delivery, setDelivery] = useState<Delivery | null>(null);
+  const [saleDetails, setSaleDetails] = useState<SaleDetailsState | null>(null);
   const [filter, setFilter] = useState<SaleFilter>("active");
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
-  const [detailLoading, setDetailLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const [success, setSuccess] = useState("");
+  const [error, setErrorState] = useState("");
+  const [success, setSuccessState] = useState("");
 
   const [createSaleOpen, setCreateSaleOpen] = useState(false);
   const [saleCustomerId, setSaleCustomerId] = useState("");
@@ -249,30 +267,41 @@ export default function VentasPage() {
   const [productId, setProductId] = useState("");
   const [quantity, setQuantity] = useState("1");
   const [unitPrice, setUnitPrice] = useState("");
-  const [discountValue, setDiscountValue] = useState("0");
+  const [discountOverride, setDiscountOverride] = useState<{ saleId: string; base: string; value: string } | null>(null);
 
-  const [paymentAmount, setPaymentAmount] = useState("");
+  const [paymentAmountOverride, setPaymentAmountOverride] = useState<{ saleId: string; remaining: number; value: string } | null>(null);
   const [paymentMethod, setPaymentMethod] = useState("yape");
   const [paymentReference, setPaymentReference] = useState("");
   const [cashAccountId, setCashAccountId] = useState("");
-
-  const [deliveryForm, setDeliveryForm] = useState<DeliveryForm>(emptyDeliveryForm);
-  const [driverReference, setDriverReference] = useState("");
-  const [deliveryEditing, setDeliveryEditing] = useState(false);
-
-  useEffect(() => {
-    setDarkMode(window.localStorage.getItem("elite-gamma-theme") === "dark");
-    const handleThemeChange = (event: Event) => {
-      const customEvent = event as CustomEvent<{ darkMode: boolean }>;
-      setDarkMode(Boolean(customEvent.detail?.darkMode));
-    };
-    window.addEventListener("elite-gamma-theme-change", handleThemeChange);
-    return () => window.removeEventListener("elite-gamma-theme-change", handleThemeChange);
+  const [returnQuantities, setReturnQuantities] = useState<Record<string, string>>({});
+  const isMountedRef = useRef(false);
+  const returnKeysRef = useRef(new Map<string, string>());
+  const dataRequestRef = useRef(0);
+  const detailRequestRef = useRef(0);
+  const filterRef = useRef<{ filter: SaleFilter; search: string }>({ filter: "active", search: "" });
+  const setError = useCallback((message: string) => {
+    if (isMountedRef.current) setErrorState(message);
+  }, []);
+  const setSuccess = useCallback((message: string) => {
+    if (isMountedRef.current) setSuccessState(message);
   }, []);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError("");
+  const [deliveryFormDraft, setDeliveryFormDraft] = useState<{ key: string; value: DeliveryForm } | null>(null);
+  const [driverReference, setDriverReference] = useState("");
+  const [deliveryEditingForSale, setDeliveryEditingForSale] = useState("");
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      dataRequestRef.current += 1;
+      detailRequestRef.current += 1;
+    };
+  }, []);
+
+  const loadData = useCallback(async (): Promise<boolean> => {
+    if (!isMountedRef.current) return false;
+    const requestId = ++dataRequestRef.current;
     try {
       const supabase = createClient();
       const { data: business, error: businessError } = await supabase
@@ -282,9 +311,6 @@ export default function VentasPage() {
         .maybeSingle();
       if (businessError) throw new Error(`Negocio: ${businessError.message}`);
       if (!business) throw new Error("No encontramos ELITE GAMMA asociado a tu usuario.");
-      setBusinessId(business.id);
-      setBusinessName(business.name ?? "ELITE GAMMA");
-
       const [salesResult, customersResult, productsResult, stockResult, cashResult] = await Promise.all([
         supabase
           .from("sales")
@@ -321,7 +347,11 @@ export default function VentasPage() {
       if (stockResult.error) throw new Error(`Stock: ${stockResult.error.message}`);
       if (cashResult.error) throw new Error(`Cuentas de caja: ${cashResult.error.message}`);
 
+      if (!isMountedRef.current || requestId !== dataRequestRef.current) return false;
+
       const stockMap = new Map((stockResult.data ?? []).map((row) => [row.product_id, Number(row.stock_quantity)]));
+      const loadedSales = (salesResult.data ?? []) as Sale[];
+      const loadedCustomers = (customersResult.data ?? []) as Customer[];
       const loadedProducts: Product[] = (productsResult.data ?? []).map((row) => ({
         ...row,
         cost_price: numeric(row.cost_price),
@@ -331,32 +361,47 @@ export default function VentasPage() {
         stock_quantity: stockMap.get(row.id) ?? 0,
       }));
 
-      setSales((salesResult.data ?? []) as Sale[]);
-      setCustomers((customersResult.data ?? []) as Customer[]);
+      setSales(loadedSales);
+      setCustomers(loadedCustomers);
       setProducts(loadedProducts);
-      setCashAccounts((cashResult.data ?? []) as CashAccount[]);
-      setCashAccountId((current) => current || cashResult.data?.[0]?.id || "");
-      setSelectedSaleId((current) => current || salesResult.data?.[0]?.id || "");
+      const loadedCashAccounts = (cashResult.data ?? []) as CashAccount[];
+      const penCashAccounts = loadedCashAccounts.filter(
+        (account) => account.is_active && account.currency_code === "PEN"
+      );
+      setCashAccounts(loadedCashAccounts);
+      setCashAccountId((current) =>
+        penCashAccounts.some((account) => account.id === current)
+          ? current
+          : penCashAccounts[0]?.id ?? ""
+      );
+      const visibleSales = filterSales(loadedSales, loadedCustomers, filterRef.current.filter, filterRef.current.search);
+      setSelectedSaleId((current) => visibleSales.some((sale) => sale.id === current)
+        ? current
+        : visibleSales[0]?.id ?? "");
+      setBusinessId(business.id);
+      setBusinessName(business.name ?? "ELITE GAMMA");
+      setError("");
+      return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "No se pudieron cargar las ventas.");
+      if (requestId !== dataRequestRef.current) return false;
+      if (isMountedRef.current) setError(err instanceof Error ? err.message : "No se pudieron cargar las ventas.");
+      return false;
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && requestId === dataRequestRef.current) setLoading(false);
     }
-  }, []);
+  }, [setError]);
 
   useEffect(() => {
-    void loadData();
+    let active = true;
+    void Promise.resolve().then(() => active ? loadData() : undefined);
+    return () => { active = false; };
   }, [loadData]);
 
-  const loadSaleDetails = useCallback(async (saleId: string) => {
-    if (!businessId || !saleId) {
-      setSaleItems([]);
-      setPayments([]);
-      setDelivery(null);
-      return;
-    }
-    setDetailLoading(true);
-    setError("");
+  const loadSaleDetails = useCallback(async (saleId: string): Promise<boolean> => {
+    if (!isMountedRef.current) return false;
+    if (saleId && saleId !== selectedSaleId) return true;
+    const requestId = ++detailRequestRef.current;
+    if (!businessId || !saleId) return true;
     try {
       const supabase = createClient();
       const [itemsResult, paymentsResult, deliveryResult] = await Promise.all([
@@ -382,26 +427,46 @@ export default function VentasPage() {
       if (itemsResult.error) throw new Error(`Detalle de productos: ${itemsResult.error.message}`);
       if (paymentsResult.error) throw new Error(`Pagos: ${paymentsResult.error.message}`);
       if (deliveryResult.error) throw new Error(`Entrega: ${deliveryResult.error.message}`);
-      setSaleItems((itemsResult.data ?? []) as SaleItem[]);
-      setPayments((paymentsResult.data ?? []) as Payment[]);
+      if (!isMountedRef.current || requestId !== detailRequestRef.current || saleId !== selectedSaleId) return true;
       const nextDelivery = (deliveryResult.data ?? null) as Delivery | null;
-      setDelivery(nextDelivery);
+      setSaleDetails({
+        saleId,
+        items: (itemsResult.data ?? []) as SaleItem[],
+        payments: (paymentsResult.data ?? []) as Payment[],
+        delivery: nextDelivery,
+      });
       setDriverReference(nextDelivery?.driver_reference ?? "");
+      setError("");
+      return true;
     } catch (err) {
+      if (!isMountedRef.current || requestId !== detailRequestRef.current) return true;
+      setSaleDetails({ saleId, items: [], payments: [], delivery: null });
       setError(err instanceof Error ? err.message : "No se pudo cargar el detalle de la venta.");
-    } finally {
-      setDetailLoading(false);
+      return false;
     }
-  }, [businessId]);
+  }, [businessId, selectedSaleId, setError]);
+
+  const refreshSales = useCallback(async (saleId?: string): Promise<boolean> => {
+    if (!isMountedRef.current) return false;
+    setLoading(true);
+    setError("");
+    if (!(await loadData())) return false;
+    return saleId ? loadSaleDetails(saleId) : true;
+  }, [loadData, loadSaleDetails, setError]);
 
   useEffect(() => {
-    if (businessId && selectedSaleId) void loadSaleDetails(selectedSaleId);
-    else {
-      setSaleItems([]);
-      setPayments([]);
-      setDelivery(null);
-    }
+    let active = true;
+    if (businessId && selectedSaleId) {
+      void Promise.resolve().then(() => active ? loadSaleDetails(selectedSaleId) : undefined);
+    } else detailRequestRef.current += 1;
+    return () => { active = false; };
   }, [businessId, selectedSaleId, loadSaleDetails]);
+
+  const currentSaleDetails = saleDetails?.saleId === selectedSaleId ? saleDetails : null;
+  const saleItems = currentSaleDetails?.items ?? [];
+  const payments = currentSaleDetails?.payments ?? [];
+  const delivery = currentSaleDetails?.delivery ?? null;
+  const detailLoading = Boolean(selectedSaleId && !currentSaleDetails);
 
   const selectedSale = useMemo(
     () => sales.find((sale) => sale.id === selectedSaleId) ?? null,
@@ -412,26 +477,22 @@ export default function VentasPage() {
     [customers, selectedSale]
   );
   const filteredSales = useMemo(() => {
-    const term = search.trim().toLowerCase();
-    return sales.filter((sale) => {
-      if (filter === "active" && sale.status === "cancelled") return false;
-      if (filter !== "all" && filter !== "active" && sale.status !== filter) return false;
-      if (!term) return true;
-      const customer = customers.find((item) => item.id === sale.customer_id);
-      return [sale.sale_number ?? "", customer?.full_name ?? "", customer?.phone ?? "", channelLabel(sale.channel)]
-        .join(" ").toLowerCase().includes(term);
-    });
+    return filterSales(sales, customers, filter, search);
   }, [sales, customers, filter, search]);
 
-  useEffect(() => {
-    if (filteredSales.length === 0) {
-      if (selectedSaleId) setSelectedSaleId("");
-      return;
-    }
-    if (!filteredSales.some((sale) => sale.id === selectedSaleId)) {
-      setSelectedSaleId(filteredSales[0].id);
-    }
-  }, [filteredSales, selectedSaleId]);
+  function handleFilterChange(nextFilter: SaleFilter) {
+    filterRef.current = { ...filterRef.current, filter: nextFilter };
+    setFilter(nextFilter);
+    const matches = filterSales(sales, customers, nextFilter, search);
+    if (!matches.some((sale) => sale.id === selectedSaleId)) setSelectedSaleId(matches[0]?.id ?? "");
+  }
+
+  function handleSearchChange(nextSearch: string) {
+    filterRef.current = { ...filterRef.current, search: nextSearch };
+    setSearch(nextSearch);
+    const matches = filterSales(sales, customers, filter, nextSearch);
+    if (!matches.some((sale) => sale.id === selectedSaleId)) setSelectedSaleId(matches[0]?.id ?? "");
+  }
 
   const stats = useMemo(() => {
     const active = sales.filter((sale) => sale.status !== "cancelled");
@@ -452,45 +513,63 @@ export default function VentasPage() {
   const pendingTotal = pendingPayments.reduce((sum, payment) => sum + numeric(payment.amount), 0);
   const totalCommitted = confirmedTotal + pendingTotal;
   const remainingToRegister = Math.max(0, numeric(selectedSale?.total_amount) - totalCommitted);
-  const remainingToConfirm = Math.max(0, numeric(selectedSale?.total_amount) - confirmedTotal);
+  const discountBase = numeric(selectedSale?.discount_amount).toFixed(2);
+  const discountValue = discountOverride?.saleId === selectedSaleId && discountOverride.base === discountBase
+    ? discountOverride.value
+    : discountBase;
+  const paymentAmountBase = remainingToRegister > 0 ? remainingToRegister.toFixed(2) : "";
+  const paymentAmount = paymentAmountOverride?.saleId === selectedSaleId && paymentAmountOverride.remaining === remainingToRegister
+    ? paymentAmountOverride.value
+    : paymentAmountBase;
+  const penCashAccounts = cashAccounts.filter(
+    (account) => account.is_active && account.currency_code === "PEN"
+  );
+  const selectedCashAccount = penCashAccounts.find((account) => account.id === cashAccountId) ?? null;
+  const canManageDelivery = Boolean(
+    selectedSale && selectedSale.payment_status === "confirmed" &&
+    ["paid", "preparing"].includes(selectedSale.status)
+  );
+  const canUpdateDeliveryStatus = Boolean(
+    selectedSale && selectedSale.payment_status === "confirmed" &&
+    ["paid", "preparing", "shipped"].includes(selectedSale.status)
+  );
+  const canConfirmDelivery = Boolean(
+    selectedSale?.payment_status === "confirmed" && selectedSale.status === "shipped" &&
+    delivery && ["picked_up", "in_transit"].includes(delivery.delivery_status)
+  );
+  const selectedProduct = products.find((product) => product.id === productId) ?? null;
+  const quantityAlreadyInSale = selectedProduct
+    ? saleItems
+      .filter((item) => item.product_id === selectedProduct.id)
+      .reduce((sum, item) => sum + numeric(item.quantity), 0)
+    : 0;
+  const availableForSale = selectedProduct
+    ? Math.max(0, selectedProduct.stock_quantity - quantityAlreadyInSale)
+    : 0;
+  const deliveryFormDefaults: DeliveryForm = delivery
+    ? {
+      recipient_name: delivery.recipient_name ?? "",
+      recipient_phone: delivery.recipient_phone ?? "",
+      delivery_address: delivery.delivery_address ?? "",
+      address_reference: delivery.address_reference ?? "",
+      delivery_cost: numeric(delivery.delivery_cost).toFixed(2),
+      notes: delivery.notes ?? "",
+    }
+    : {
+      recipient_name: selectedCustomer?.full_name ?? "",
+      recipient_phone: selectedCustomer?.phone ?? "",
+      delivery_address: selectedCustomer?.address ?? "",
+      address_reference: selectedCustomer?.district ?? "",
+      delivery_cost: "",
+      notes: "",
+    };
+  const deliveryFormKey = JSON.stringify([selectedSaleId, delivery?.id ?? null, deliveryFormDefaults]);
+  const deliveryForm = deliveryFormDraft?.key === deliveryFormKey ? deliveryFormDraft.value : deliveryFormDefaults;
+  const deliveryEditing = Boolean(selectedSaleId && deliveryEditingForSale === selectedSaleId);
 
-  useEffect(() => {
-    if (!selectedSale) {
-      setPaymentAmount("");
-      setDiscountValue("0");
-      return;
-    }
-    setDiscountValue(numeric(selectedSale.discount_amount).toFixed(2));
-    setPaymentAmount(remainingToRegister > 0 ? remainingToRegister.toFixed(2) : "");
-  }, [selectedSaleId, selectedSale?.discount_amount, selectedSale?.total_amount, remainingToRegister]);
-
-  useEffect(() => {
-    if (!selectedSale) {
-      setDeliveryForm(emptyDeliveryForm);
-      setDeliveryEditing(false);
-      return;
-    }
-    if (delivery) {
-      setDeliveryForm({
-        recipient_name: delivery.recipient_name ?? "",
-        recipient_phone: delivery.recipient_phone ?? "",
-        delivery_address: delivery.delivery_address ?? "",
-        address_reference: delivery.address_reference ?? "",
-        delivery_cost: numeric(delivery.delivery_cost).toFixed(2),
-        notes: delivery.notes ?? "",
-      });
-      setDeliveryEditing(false);
-    } else {
-      setDeliveryForm({
-        recipient_name: selectedCustomer?.full_name ?? "",
-        recipient_phone: selectedCustomer?.phone ?? "",
-        delivery_address: selectedCustomer?.address ?? "",
-        address_reference: selectedCustomer?.district ?? "",
-        delivery_cost: "",
-        notes: "",
-      });
-    }
-  }, [selectedSaleId, delivery, selectedCustomer, selectedSale]);
+  function updateDeliveryForm(fieldName: keyof DeliveryForm, value: string) {
+    setDeliveryFormDraft({ key: deliveryFormKey, value: { ...deliveryForm, [fieldName]: value } });
+  }
 
   const pageBg = darkMode ? "bg-[#0D1118] text-[#E7EAF0]" : "bg-[#F6F7F9] text-[#20232B]";
   const surface = darkMode ? "border-[#293241] bg-[#171D28]" : "border-[#EAECF0] bg-white";
@@ -513,16 +592,18 @@ export default function VentasPage() {
         p_notes: saleNotes.trim() || null,
       });
       if (rpcError) throw new Error(rpcError.message);
+      if (!isMountedRef.current) return;
       const newSaleId = String(data);
       setCreateSaleOpen(false);
       setSaleCustomerId(""); setSaleChannel("facebook_marketplace"); setSaleNotes("");
-      await loadData();
+      if (!(await refreshSales())) return;
       setSelectedSaleId(newSaleId);
+      filterRef.current = { ...filterRef.current, filter: "all" };
       setFilter("all");
       setSuccess("Borrador de venta creado. Ahora agrega los productos.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo crear el borrador.");
-    } finally { setSaving(false); }
+    } finally { if (isMountedRef.current) setSaving(false); }
   }
 
   async function handleCreateCustomer(event: FormEvent<HTMLFormElement>) {
@@ -546,14 +627,15 @@ export default function VentasPage() {
         .select("id")
         .single();
       if (insertError) throw new Error(insertError.message);
+      if (!isMountedRef.current) return;
       setCustomerModalOpen(false);
       setCustomerForm(emptyCustomerForm);
-      await loadData();
+      if (!(await refreshSales())) return;
       if (data?.id) setSaleCustomerId(data.id);
       setSuccess("Cliente registrado correctamente.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo registrar el cliente.");
-    } finally { setSaving(false); }
+    } finally { if (isMountedRef.current) setSaving(false); }
   }
 
   function chooseProduct(nextId: string) {
@@ -570,6 +652,20 @@ export default function VentasPage() {
     if (!businessId || !selectedSale || !productId) return;
     const parsedQuantity = Number(quantity);
     const parsedPrice = Number(unitPrice);
+    const selectedProduct = products.find((product) => product.id === productId);
+    if (!selectedProduct) { setError("El producto seleccionado ya no está disponible. Actualiza los datos e inténtalo nuevamente."); return; }
+    const quantityAlreadyInSale = saleItems
+      .filter((item) => item.product_id === productId)
+      .reduce((sum, item) => sum + numeric(item.quantity), 0);
+    const availableForSale = selectedProduct.stock_quantity - quantityAlreadyInSale;
+    if (parsedQuantity > availableForSale) {
+      setError(`Solo quedan ${Math.max(0, availableForSale)} unidades disponibles para esta venta.`);
+      return;
+    }
+    if (selectedProduct.min_sale_price !== null && parsedPrice < selectedProduct.min_sale_price) {
+      setError(`El precio no puede ser menor al mínimo permitido de ${money(selectedProduct.min_sale_price)}.`);
+      return;
+    }
     if (!Number.isInteger(parsedQuantity) || parsedQuantity <= 0) { setError("La cantidad debe ser un número entero mayor que cero."); return; }
     if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) { setError("Ingresa un precio unitario válido."); return; }
     setSaving(true); setError(""); setSuccess("");
@@ -583,13 +679,13 @@ export default function VentasPage() {
         p_unit_price: parsedPrice,
       });
       if (rpcError) throw new Error(rpcError.message);
+      if (!isMountedRef.current) return;
       setProductId(""); setQuantity("1"); setUnitPrice("");
-      await loadSaleDetails(selectedSale.id);
-      await loadData();
+      if (!(await refreshSales(selectedSale.id))) return;
       setSuccess("Producto agregado a la venta.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo agregar el producto.");
-    } finally { setSaving(false); }
+    } finally { if (isMountedRef.current) setSaving(false); }
   }
 
   async function handleRemoveItem(item: SaleItem) {
@@ -603,18 +699,22 @@ export default function VentasPage() {
         p_sale_item_id: item.id,
       });
       if (rpcError) throw new Error(rpcError.message);
-      await loadSaleDetails(selectedSale.id);
-      await loadData();
+      if (!(await refreshSales(selectedSale.id))) return;
       setSuccess("Producto retirado del borrador.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo quitar el producto.");
-    } finally { setSaving(false); }
+    } finally { if (isMountedRef.current) setSaving(false); }
   }
 
   async function handleDiscount(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!businessId || !selectedSale) return;
     const amount = Number(discountValue);
+    const subtotal = numeric(selectedSale.product_subtotal);
+    if (amount >= subtotal) {
+      setError("El descuento debe ser menor que el subtotal de los productos.");
+      return;
+    }
     if (!Number.isFinite(amount) || amount < 0) { setError("El descuento no es válido."); return; }
     setSaving(true); setError(""); setSuccess("");
     try {
@@ -625,12 +725,11 @@ export default function VentasPage() {
         p_discount_amount: amount,
       });
       if (rpcError) throw new Error(rpcError.message);
-      await loadSaleDetails(selectedSale.id);
-      await loadData();
+      if (!(await refreshSales(selectedSale.id))) return;
       setSuccess("Descuento actualizado. El sistema valida los precios mínimos internos.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo aplicar el descuento.");
-    } finally { setSaving(false); }
+    } finally { if (isMountedRef.current) setSaving(false); }
   }
 
   async function handleSubmitForPayment() {
@@ -643,12 +742,11 @@ export default function VentasPage() {
         p_business_id: businessId, p_sale_id: selectedSale.id,
       });
       if (rpcError) throw new Error(rpcError.message);
-      await loadData();
-      await loadSaleDetails(selectedSale.id);
+      if (!(await refreshSales(selectedSale.id))) return;
       setSuccess("Venta enviada a pendiente de pago.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo enviar la venta.");
-    } finally { setSaving(false); }
+    } finally { if (isMountedRef.current) setSaving(false); }
   }
 
   async function handleRegisterPayment(event: FormEvent<HTMLFormElement>) {
@@ -668,16 +766,22 @@ export default function VentasPage() {
         p_reference: paymentReference.trim() || null,
       });
       if (rpcError) throw new Error(rpcError.message);
+      if (!isMountedRef.current) return;
       setPaymentReference("");
-      await loadSaleDetails(selectedSale.id);
+      if (!(await loadSaleDetails(selectedSale.id))) return;
       setSuccess("Pago registrado como pendiente de verificación. Todavía no es un ingreso confirmado.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo registrar el pago.");
-    } finally { setSaving(false); }
+    } finally { if (isMountedRef.current) setSaving(false); }
   }
 
   async function handleConfirmPayment(payment: Payment) {
-    if (!businessId || !cashAccountId) { setError("Selecciona una cuenta de caja activa en PEN."); return; }
+    if (!businessId || !selectedCashAccount) {
+      setError(penCashAccounts.length
+        ? "Selecciona una cuenta de caja activa en PEN."
+        : "No hay una cuenta de caja activa en PEN. Activa o crea una cuenta en soles para confirmar pagos.");
+      return;
+    }
     if (!window.confirm(`Confirma únicamente si ya verificaste ${money(payment.amount)} en tu aplicación de Yape, Plin o banco. ¿El dinero ingresó realmente?`)) return;
     setSaving(true); setError(""); setSuccess("");
     try {
@@ -688,12 +792,47 @@ export default function VentasPage() {
         p_cash_account_id: cashAccountId,
       });
       if (rpcError) throw new Error(rpcError.message);
-      await loadData();
-      await loadSaleDetails(payment.sale_id);
+      if (!(await refreshSales(payment.sale_id))) return;
       setSuccess("Pago verificado. El ingreso se registró en caja; el stock se descuenta únicamente cuando la venta llega al 100% pagado.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo confirmar el pago.");
-    } finally { setSaving(false); }
+    } finally { if (isMountedRef.current) setSaving(false); }
+  }
+
+  async function handleRegisterReturn(item: SaleItem) {
+    if (!businessId || !selectedSale) return;
+    if (selectedSale.payment_status !== "confirmed" || !["paid", "preparing", "shipped", "delivered"].includes(selectedSale.status)) {
+      setError("Solo puedes registrar devoluciones de una venta pagada y con pago confirmado.");
+      return;
+    }
+    const parsedQuantity = Number(returnQuantities[item.id] ?? "");
+    if (!Number.isInteger(parsedQuantity) || parsedQuantity <= 0 || parsedQuantity > item.quantity) {
+      setError("Ingresa una cantidad entera mayor que cero y no superior a la cantidad vendida.");
+      return;
+    }
+    const requestKey = `${item.id}:${parsedQuantity}`;
+    const idempotencyKey = returnKeysRef.current.get(requestKey) ?? crypto.randomUUID();
+    returnKeysRef.current.set(requestKey, idempotencyKey);
+    setSaving(true); setError(""); setSuccess("");
+    try {
+      const supabase = createClient();
+      const { error: rpcError } = await supabase.rpc("register_sale_return", {
+        p_business_id: businessId,
+        p_sale_id: selectedSale.id,
+        p_sale_item_id: item.id,
+        p_product_id: item.product_id,
+        p_quantity: parsedQuantity,
+        p_idempotency_key: idempotencyKey,
+      });
+      if (rpcError) throw new Error(rpcError.message);
+      if (!isMountedRef.current) return;
+      if (!(await refreshSales(selectedSale.id))) return;
+      returnKeysRef.current.delete(requestKey);
+      setReturnQuantities((current) => ({ ...current, [item.id]: "" }));
+      setSuccess("Devolución registrada y vinculada al costo FIFO original. No se creó una venta ni un ingreso de caja.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudo registrar la devolución.");
+    } finally { if (isMountedRef.current) setSaving(false); }
   }
 
   async function handleCancelSale() {
@@ -706,12 +845,11 @@ export default function VentasPage() {
         p_business_id: businessId, p_sale_id: selectedSale.id,
       });
       if (rpcError) throw new Error(rpcError.message);
-      await loadData();
-      await loadSaleDetails(selectedSale.id);
+      if (!(await refreshSales(selectedSale.id))) return;
       setSuccess("Venta cancelada. El historial se conservó y no se modificó el stock.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo cancelar la venta.");
-    } finally { setSaving(false); }
+    } finally { if (isMountedRef.current) setSaving(false); }
   }
 
   async function handlePreparing() {
@@ -723,17 +861,20 @@ export default function VentasPage() {
         p_business_id: businessId, p_sale_id: selectedSale.id,
       });
       if (rpcError) throw new Error(rpcError.message);
-      await loadData();
-      await loadSaleDetails(selectedSale.id);
+      if (!(await refreshSales(selectedSale.id))) return;
       setSuccess("Venta marcada como en preparación.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo actualizar el estado de la venta.");
-    } finally { setSaving(false); }
+    } finally { if (isMountedRef.current) setSaving(false); }
   }
 
   async function handleSaveDelivery(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!businessId || !selectedSale) return;
+    if (!canManageDelivery) {
+      setError("Para guardar el delivery, el pago debe estar confirmado y la venta pagada o en preparación.");
+      return;
+    }
     const deliveryCost = Number(deliveryForm.delivery_cost);
     if (!deliveryForm.recipient_name.trim() || !deliveryForm.recipient_phone.trim() || !deliveryForm.delivery_address.trim()) {
       setError("Completa el nombre, teléfono y dirección del destinatario."); return;
@@ -753,17 +894,21 @@ export default function VentasPage() {
         p_notes: deliveryForm.notes.trim() || null,
       });
       if (rpcError) throw new Error(rpcError.message);
-      setDeliveryEditing(false);
-      await loadData();
-      await loadSaleDetails(selectedSale.id);
+      if (!isMountedRef.current) return;
+      setDeliveryEditingForSale("");
+      if (!(await refreshSales(selectedSale.id))) return;
       setSuccess("Entrega inDrive guardada. El transporte lo paga el cliente directamente al conductor y no se registró en caja.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo guardar la entrega.");
-    } finally { setSaving(false); }
+    } finally { if (isMountedRef.current) setSaving(false); }
   }
 
   async function handleDeliveryStatus(nextStatus: string) {
     if (!businessId || !delivery) return;
+    if (!canUpdateDeliveryStatus) {
+      setError("Para cambiar el estado del delivery, el pago debe estar confirmado y la venta pagada, en preparación o en reparto.");
+      return;
+    }
     const labels: Record<string, string> = {
       requested: "Solicitada", picked_up: "Recogida por el conductor",
       in_transit: "En tránsito", failed: "Incidencia de entrega",
@@ -780,16 +925,19 @@ export default function VentasPage() {
         p_notes: deliveryForm.notes.trim() || null,
       });
       if (rpcError) throw new Error(rpcError.message);
-      await loadData();
-      await loadSaleDetails(delivery.sale_id);
+      if (!(await refreshSales(delivery.sale_id))) return;
       setSuccess("Estado de entrega actualizado.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo actualizar la entrega.");
-    } finally { setSaving(false); }
+    } finally { if (isMountedRef.current) setSaving(false); }
   }
 
   async function handleConfirmDelivery() {
     if (!businessId || !delivery) return;
+    if (!canConfirmDelivery) {
+      setError("Para confirmar la entrega se requiere pago confirmado, venta en reparto y entrega recogida o en tránsito.");
+      return;
+    }
     if (!window.confirm("Confirma solo cuando el destinatario te haya comunicado el código de entrega de inDrive. No escribas ni guardes el código aquí. ¿Confirmar entrega?")) return;
     setSaving(true); setError(""); setSuccess("");
     try {
@@ -798,8 +946,7 @@ export default function VentasPage() {
         p_business_id: businessId, p_delivery_id: delivery.id,
       });
       if (rpcError) throw new Error(rpcError.message);
-      await loadData();
-      await loadSaleDetails(delivery.sale_id);
+      if (!(await refreshSales(delivery.sale_id))) return;
       setSuccess("Entrega confirmada. Solo se guardó la fecha y hora de confirmación, no el código.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo confirmar la entrega.");
@@ -809,7 +956,6 @@ export default function VentasPage() {
   const canEditDraft = selectedSale?.status === "draft";
   const canReceivePayment = selectedSale?.status === "pending_payment";
   const canPrepare = selectedSale?.status === "paid" && selectedSale.payment_status === "confirmed";
-  const canManageDelivery = Boolean(selectedSale && ["paid", "preparing"].includes(selectedSale.status));
   const canCancel = Boolean(selectedSale && ["draft", "pending_payment"].includes(selectedSale.status));
 
   if (loading) {
@@ -869,16 +1015,16 @@ export default function VentasPage() {
                   </div>
                   <p className={`mt-1 text-xs ${muted}`}>Busca y filtra por estado</p>
                 </div>
-                <button type="button" onClick={() => void loadData()} className={`${subtleButton} shrink-0 !rounded-xl`} aria-label="Actualizar ventas">↻</button>
+                <button type="button" onClick={() => void refreshSales()} className={`${subtleButton} shrink-0 !rounded-xl`} aria-label="Actualizar ventas">↻</button>
               </div>
               <div className="grid items-end gap-3 sm:grid-cols-[minmax(0,1fr)_155px]">
                 <label className="block min-w-0">
                   <span className={`mb-1 block text-[10px] font-semibold uppercase tracking-wide ${muted}`}>Buscar</span>
-                  <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Número de venta, cliente o teléfono…" className={field} aria-label="Buscar ventas" />
+                  <input value={search} onChange={(event) => handleSearchChange(event.target.value)} placeholder="Número de venta, cliente o teléfono…" className={field} aria-label="Buscar ventas" />
                 </label>
                 <label className="relative block">
                   <span className={`mb-1 block text-[10px] font-semibold uppercase tracking-wide ${muted}`}>Estado</span>
-                  <select value={filter} onChange={(event) => setFilter(event.target.value as SaleFilter)} className={`${field} cursor-pointer !py-[11px]`} aria-label="Filtrar ventas por estado">
+                  <select value={filter} onChange={(event) => handleFilterChange(event.target.value as SaleFilter)} className={`${field} cursor-pointer !py-[11px]`} aria-label="Filtrar ventas por estado">
                     {saleFilters.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
                   </select>
                 </label>
@@ -968,20 +1114,40 @@ export default function VentasPage() {
                         {saleItems.map((item) => {
                           const lineSubtotal = numeric(item.quantity) * numeric(item.unit_price) - numeric(item.discount_amount);
                           return (
-                            <div key={item.id} className={`flex items-center justify-between gap-3 border-b px-3 py-3 last:border-b-0 ${darkMode ? "border-[#293241]" : "border-[#F0F1F3]"}`}>
+                            <div key={item.id} className={`flex flex-col justify-between gap-3 border-b px-3 py-3 last:border-b-0 sm:flex-row sm:items-center ${darkMode ? "border-[#293241]" : "border-[#F0F1F3]"}`}>
                               <div className="min-w-0">
                                 <p className={`truncate text-xs font-semibold ${title}`}>{item.product_name_snapshot ?? "Producto"}</p>
                                 <p className={`mt-1 text-[10px] ${muted}`}>{item.sku_snapshot ?? "Sin SKU"} · {item.quantity} × {money(item.unit_price)}</p>
                                 {numeric(item.discount_amount) > 0 && <p className="mt-1 text-[10px] text-emerald-500">Descuento asignado: {money(item.discount_amount)}</p>}
                               </div>
-                              <div className="flex shrink-0 items-center gap-3">
+                              <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
                                 <p className={`text-xs font-bold tabular-nums ${title}`}>{money(lineSubtotal)}</p>
                                 {canEditDraft && <button type="button" disabled={saving} onClick={() => void handleRemoveItem(item)} className="rounded-md px-2 py-1 text-xs text-rose-500 hover:bg-rose-500/10" title="Quitar producto">Quitar</button>}
+                                {selectedSale.payment_status === "confirmed" && ["paid", "preparing", "shipped", "delivered"].includes(selectedSale.status) && (
+                                  <form onSubmit={(event) => { event.preventDefault(); void handleRegisterReturn(item); }} className="flex items-center gap-2">
+                                    <input
+                                      type="number"
+                                      min="1"
+                                      max={item.quantity}
+                                      step="1"
+                                      required
+                                      value={returnQuantities[item.id] ?? ""}
+                                      onChange={(event) => setReturnQuantities((current) => ({ ...current, [item.id]: event.target.value }))}
+                                      className={`${field} !w-20 !px-2 !py-1.5`}
+                                      aria-label={`Cantidad a devolver de ${item.product_name_snapshot ?? "producto"}`}
+                                      placeholder="Cant."
+                                    />
+                                    <button type="submit" disabled={saving} className="rounded-md px-2 py-1.5 text-xs text-amber-600 hover:bg-amber-500/10">Registrar devolución</button>
+                                  </form>
+                                )}
                               </div>
                             </div>
                           );
                         })}
                       </div>
+                    )}
+                    {saleItems.length > 0 && (selectedSale.payment_status !== "confirmed" || !["paid", "preparing", "shipped", "delivered"].includes(selectedSale.status)) && (
+                      <p className={`mt-2 text-[10px] ${muted}`}>Las devoluciones solo se registran cuando la venta está pagada y el pago confirmado.</p>
                     )}
 
                     {canEditDraft && (
@@ -1002,6 +1168,7 @@ export default function VentasPage() {
                           const p = products.find((item) => item.id === productId);
                           return p ? <p className={`mt-2 text-[10px] ${muted}`}>Precio de referencia: {money(p.sale_price)}{p.offer_price ? ` · Oferta: ${money(p.offer_price)}` : ""}{p.min_sale_price !== null ? ` · Mínimo interno: ${money(p.min_sale_price)}` : " · Sin mínimo configurado"}. Este mínimo es información interna y no se muestra al cliente.</p> : null;
                         })()}
+                        {selectedProduct && <p className={`mt-1 text-[10px] ${muted}`}>Disponible para esta venta: {availableForSale} de {selectedProduct.stock_quantity} unidades en stock.</p>}
                         {products.every((product) => product.stock_quantity <= 0) && <p className={`mt-2 text-[10px] ${muted}`}>No hay productos activos con stock disponible para agregar.</p>}
                       </form>
                     )}
@@ -1015,10 +1182,11 @@ export default function VentasPage() {
                     </div>
                     {canEditDraft && (
                       <form onSubmit={handleDiscount} className="mt-4 flex flex-col gap-2 border-t pt-3 sm:flex-row sm:items-end" style={{ borderColor: darkMode ? "#354153" : "#E5E7EB" }}>
-                        <label className="flex-1"><span className={`mb-1 block text-[10px] font-semibold ${muted}`}>Descuento total (S/)</span><input type="number" min="0" step="0.01" value={discountValue} onChange={(event) => setDiscountValue(event.target.value)} className={field} /></label>
+                        <label className="flex-1"><span className={`mb-1 block text-[10px] font-semibold ${muted}`}>Descuento total (S/)</span><input type="number" min="0" step="0.01" value={discountValue} onChange={(event) => setDiscountOverride({ saleId: selectedSaleId, base: discountBase, value: event.target.value })} className={field} /></label>
                         <button type="submit" disabled={saving || saleItems.length === 0} className={subtleButton}>Aplicar descuento</button>
                       </form>
                     )}
+                    {canEditDraft && saleItems.length > 0 && <p className={`mt-2 text-[10px] ${muted}`}>El descuento debe ser menor que el subtotal; el servidor también valida su distribución y los mínimos por producto.</p>}
                     {canEditDraft && <button type="button" disabled={saving || saleItems.length === 0} onClick={() => void handleSubmitForPayment()} className={`${primaryButton} mt-3 w-full`}>Enviar a pendiente de pago</button>}
                     {canEditDraft && <p className={`mt-2 text-[10px] leading-4 ${muted}`}>Al enviar, la venta queda bloqueada para edición. El stock todavía no se descuenta y no se registra ningún ingreso.</p>}
                   </section>
@@ -1034,7 +1202,7 @@ export default function VentasPage() {
                       <form onSubmit={handleRegisterPayment} className={`rounded-lg border p-3 ${darkMode ? "border-[#354153] bg-[#101722]" : "border-[#EAECF0] bg-[#FAFBFC]"}`}>
                         <p className={`mb-2 text-[11px] font-bold ${title}`}>Registrar un pago reportado</p>
                         <div className="grid gap-2 sm:grid-cols-[1fr_1fr_1.2fr_auto]">
-                          <input type="number" required min="0.01" max={remainingToRegister} step="0.01" value={paymentAmount} onChange={(event) => setPaymentAmount(event.target.value)} placeholder="Importe S/" className={field} />
+                          <input type="number" required min="0.01" max={remainingToRegister} step="0.01" value={paymentAmount} onChange={(event) => setPaymentAmountOverride({ saleId: selectedSaleId, remaining: remainingToRegister, value: event.target.value })} placeholder="Importe S/" className={field} />
                           <select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)} className={field}>
                             <option value="yape">Yape</option><option value="plin">Plin</option><option value="bank_transfer">Transferencia</option>
                           </select>
@@ -1053,7 +1221,7 @@ export default function VentasPage() {
                                 <p className={`mt-1 text-[10px] ${muted}`}>{payment.reference ? `Operación ${payment.reference} · ` : ""}{dateTime(payment.created_at)} · {paymentStatusLabel(payment.payment_status)}</p>
                               </div>
                               {payment.payment_status === "pending" && (
-                                <button type="button" disabled={saving || !cashAccounts.length} onClick={() => void handleConfirmPayment(payment)} className={`${primaryButton} shrink-0`}>
+                                <button type="button" disabled={saving || !penCashAccounts.length || !selectedCashAccount} onClick={() => void handleConfirmPayment(payment)} className={`${primaryButton} shrink-0`}>
                                   Ya verifiqué el abono
                                 </button>
                               )}
@@ -1065,11 +1233,11 @@ export default function VentasPage() {
                       {pendingPayments.length > 0 && (
                         <div className={`rounded-lg border p-3 ${darkMode ? "border-[#354153] bg-[#101722]" : "border-[#EAECF0] bg-[#FAFBFC]"}`}>
                           <label className={`mb-2 block text-[10px] font-semibold ${muted}`}>Cuenta de caja donde se registrará el dinero recibido</label>
-                          <select value={cashAccountId} onChange={(event) => setCashAccountId(event.target.value)} className={field}>
+                          <select value={cashAccountId} onChange={(event) => setCashAccountId(event.target.value)} className={field} disabled={!penCashAccounts.length}>
                             <option value="">Selecciona cuenta de caja…</option>
-                            {cashAccounts.map((account) => <option key={account.id} value={account.id}>{account.name} · {account.currency_code}</option>)}
+                            {penCashAccounts.map((account) => <option key={account.id} value={account.id}>{account.name} · PEN</option>)}
                           </select>
-                          {!cashAccounts.length && <p className="mt-2 text-[10px] text-rose-500">No hay una cuenta de caja activa en PEN. Configura una cuenta antes de confirmar pagos.</p>}
+                          {!penCashAccounts.length && <p className="mt-2 text-[10px] text-rose-500">No hay una cuenta activa en PEN. Activa o crea una cuenta en soles antes de confirmar pagos.</p>}
                           <p className={`mt-2 text-[10px] leading-4 ${muted}`}>Confirma solo después de comprobar el abono real. Cada confirmación se registra como ingreso de caja. El inventario se descuenta al completar el 100% del total.</p>
                         </div>
                       )}
@@ -1088,7 +1256,7 @@ export default function VentasPage() {
                     </section>
                   )}
 
-                  {(canManageDelivery || Boolean(delivery) || selectedSale.status === "shipped" || selectedSale.status === "delivered") && (
+                  {(canManageDelivery || ["paid", "preparing"].includes(selectedSale.status) || Boolean(delivery) || selectedSale.status === "shipped" || selectedSale.status === "delivered") && (
                     <section className="space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div><h4 className={`text-xs font-bold uppercase tracking-wide ${title}`}>Entrega por inDrive</h4><p className={`mt-1 text-[10px] ${muted}`}>Se registra como coordinación externa, no como ingreso de ELITE GAMMA.</p></div>
@@ -1105,13 +1273,15 @@ export default function VentasPage() {
                             <div><p className={`text-[10px] ${muted}`}>Conductor / referencia</p><p className={`mt-1 text-xs font-semibold ${title}`}>{delivery.driver_reference ?? "Sin referencia"}</p></div>
                           </div>
                           <div className="mt-3 flex flex-wrap gap-2">
-                            {canManageDelivery && delivery.delivery_status !== "delivered" && delivery.delivery_status !== "cancelled" && <button type="button" onClick={() => setDeliveryEditing(true)} className={subtleButton}>Editar datos</button>}
-                            {delivery.delivery_status === "requested" && <button type="button" disabled={saving} onClick={() => void handleDeliveryStatus("picked_up")} className={primaryButton}>Conductor recogió</button>}
-                            {delivery.delivery_status === "picked_up" && <button type="button" disabled={saving} onClick={() => void handleDeliveryStatus("in_transit")} className={primaryButton}>Marcar en tránsito</button>}
-                            {delivery.delivery_status !== "delivered" && delivery.delivery_status !== "cancelled" && delivery.delivery_status !== "failed" && <button type="button" disabled={saving} onClick={() => void handleDeliveryStatus("failed")} className={`${subtleButton} !text-rose-500`}>Registrar incidencia</button>}
-                            {delivery.delivery_status === "failed" && <button type="button" disabled={saving} onClick={() => void handleDeliveryStatus("requested")} className={primaryButton}>Reprogramar entrega</button>}
-                            {(delivery.delivery_status === "picked_up" || delivery.delivery_status === "in_transit") && <button type="button" disabled={saving} onClick={() => void handleConfirmDelivery()} className={primaryButton}>Confirmar código recibido</button>}
+                            {canManageDelivery && delivery.delivery_status !== "delivered" && delivery.delivery_status !== "cancelled" && <button type="button" onClick={() => setDeliveryEditingForSale(selectedSaleId)} className={subtleButton}>Editar datos</button>}
+                            {delivery.delivery_status === "requested" && <button type="button" disabled={saving || !canUpdateDeliveryStatus} onClick={() => void handleDeliveryStatus("picked_up")} className={primaryButton}>Conductor recogió</button>}
+                            {delivery.delivery_status === "picked_up" && <button type="button" disabled={saving || !canUpdateDeliveryStatus} onClick={() => void handleDeliveryStatus("in_transit")} className={primaryButton}>Marcar en tránsito</button>}
+                            {delivery.delivery_status !== "delivered" && delivery.delivery_status !== "cancelled" && delivery.delivery_status !== "failed" && <button type="button" disabled={saving || !canUpdateDeliveryStatus} onClick={() => void handleDeliveryStatus("failed")} className={`${subtleButton} !text-rose-500`}>Registrar incidencia</button>}
+                            {delivery.delivery_status === "failed" && <button type="button" disabled={saving || !canUpdateDeliveryStatus} onClick={() => void handleDeliveryStatus("requested")} className={primaryButton}>Reprogramar entrega</button>}
+                            {(delivery.delivery_status === "picked_up" || delivery.delivery_status === "in_transit") && <button type="button" disabled={saving || !canConfirmDelivery} onClick={() => void handleConfirmDelivery()} className={primaryButton}>Confirmar código recibido</button>}
                           </div>
+                          {!canUpdateDeliveryStatus && delivery.delivery_status !== "delivered" && delivery.delivery_status !== "cancelled" && <p className="mt-3 text-[10px] text-amber-500">Para actualizar el delivery, el pago debe estar confirmado y la venta pagada, en preparación o en reparto.</p>}
+                          {(delivery.delivery_status === "picked_up" || delivery.delivery_status === "in_transit") && !canConfirmDelivery && <p className="mt-2 text-[10px] text-amber-500">Para confirmar la entrega, la venta debe estar en reparto y el pago confirmado.</p>}
                           {delivery.delivery_status === "delivered" && <p className="mt-3 text-[10px] text-emerald-500">Entrega confirmada {dateTime(delivery.delivered_at)}. No se almacenó el código de inDrive.</p>}
                           {delivery.delivery_status === "failed" && <p className="mt-3 text-[10px] text-rose-500">Entrega con incidencia. Puedes actualizar los datos y solicitar nuevamente.</p>}
                         </div>
@@ -1119,18 +1289,19 @@ export default function VentasPage() {
 
                       {canManageDelivery && (!delivery || deliveryEditing) && (
                         <form onSubmit={handleSaveDelivery} className={`rounded-lg border p-3 ${darkMode ? "border-[#354153] bg-[#101722]" : "border-[#EAECF0] bg-[#FAFBFC]"}`}>
-                          <div className="mb-3 flex items-center justify-between gap-2"><p className={`text-[11px] font-bold ${title}`}>{delivery ? "Editar datos de entrega" : "Preparar entrega"}</p>{delivery && <button type="button" onClick={() => setDeliveryEditing(false)} className={`text-[10px] ${muted}`}>Cancelar edición</button>}</div>
+                          <div className="mb-3 flex items-center justify-between gap-2"><p className={`text-[11px] font-bold ${title}`}>{delivery ? "Editar datos de entrega" : "Preparar entrega"}</p>{delivery && <button type="button" onClick={() => setDeliveryEditingForSale("")} className={`text-[10px] ${muted}`}>Cancelar edición</button>}</div>
                           <div className="grid gap-2 sm:grid-cols-2">
-                            <label><span className={`mb-1 block text-[10px] ${muted}`}>Nombre del destinatario *</span><input required value={deliveryForm.recipient_name} onChange={(event) => setDeliveryForm((current) => ({ ...current, recipient_name: event.target.value }))} className={field} /></label>
-                            <label><span className={`mb-1 block text-[10px] ${muted}`}>Teléfono *</span><input required value={deliveryForm.recipient_phone} onChange={(event) => setDeliveryForm((current) => ({ ...current, recipient_phone: event.target.value }))} className={field} /></label>
-                            <label className="sm:col-span-2"><span className={`mb-1 block text-[10px] ${muted}`}>Dirección de entrega *</span><input required value={deliveryForm.delivery_address} onChange={(event) => setDeliveryForm((current) => ({ ...current, delivery_address: event.target.value }))} className={field} /></label>
-                            <label><span className={`mb-1 block text-[10px] ${muted}`}>Referencia / distrito</span><input value={deliveryForm.address_reference} onChange={(event) => setDeliveryForm((current) => ({ ...current, address_reference: event.target.value }))} className={field} /></label>
-                            <label><span className={`mb-1 block text-[10px] ${muted}`}>Costo inDrive en soles (S/)</span><input required type="number" min="0" step="0.01" value={deliveryForm.delivery_cost} onChange={(event) => setDeliveryForm((current) => ({ ...current, delivery_cost: event.target.value }))} className={field} /></label>
-                            <label className="sm:col-span-2"><span className={`mb-1 block text-[10px] ${muted}`}>Notas</span><textarea rows={2} value={deliveryForm.notes} onChange={(event) => setDeliveryForm((current) => ({ ...current, notes: event.target.value }))} className={field} /></label>
+                            <label><span className={`mb-1 block text-[10px] ${muted}`}>Nombre del destinatario *</span><input required value={deliveryForm.recipient_name} onChange={(event) => updateDeliveryForm("recipient_name", event.target.value)} className={field} /></label>
+                            <label><span className={`mb-1 block text-[10px] ${muted}`}>Teléfono *</span><input required value={deliveryForm.recipient_phone} onChange={(event) => updateDeliveryForm("recipient_phone", event.target.value)} className={field} /></label>
+                            <label className="sm:col-span-2"><span className={`mb-1 block text-[10px] ${muted}`}>Dirección de entrega *</span><input required value={deliveryForm.delivery_address} onChange={(event) => updateDeliveryForm("delivery_address", event.target.value)} className={field} /></label>
+                            <label><span className={`mb-1 block text-[10px] ${muted}`}>Referencia / distrito</span><input value={deliveryForm.address_reference} onChange={(event) => updateDeliveryForm("address_reference", event.target.value)} className={field} /></label>
+                            <label><span className={`mb-1 block text-[10px] ${muted}`}>Costo inDrive en soles (S/)</span><input required type="number" min="0" step="0.01" value={deliveryForm.delivery_cost} onChange={(event) => updateDeliveryForm("delivery_cost", event.target.value)} className={field} /></label>
+                            <label className="sm:col-span-2"><span className={`mb-1 block text-[10px] ${muted}`}>Notas</span><textarea rows={2} value={deliveryForm.notes} onChange={(event) => updateDeliveryForm("notes", event.target.value)} className={field} /></label>
                           </div>
                           <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"><p className={`max-w-md text-[10px] leading-4 ${muted}`}>El cliente paga el transporte directamente al conductor. No sumes este importe a la venta ni lo registres en caja.</p><button type="submit" disabled={saving} className={primaryButton}>Guardar entrega</button></div>
                         </form>
                       )}
+                      {!canManageDelivery && selectedSale.status !== "delivered" && selectedSale.status !== "cancelled" && <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-600">Para guardar o editar el delivery, el pago debe estar confirmado y la venta pagada o en preparación.</p>}
 
                       {delivery && <label className="block"><span className={`mb-1 block text-[10px] ${muted}`}>Referencia del conductor (opcional)</span><input value={driverReference} onChange={(event) => setDriverReference(event.target.value)} onBlur={() => { /* se guarda al actualizar el estado */ }} placeholder="Nombre o referencia de inDrive" className={field} /></label>}
                     </section>

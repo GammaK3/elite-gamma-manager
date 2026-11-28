@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { createClient } from "@/lib/supabase/client";
+import type { Database } from "@/lib/supabase/database";
+import { useDarkMode } from "@/lib/use-dark-mode";
 
 type CashAccount = {
   id: string;
@@ -22,6 +24,10 @@ type CashMovement = {
   payment_method: string | null;
   external_reference: string | null;
   notes: string | null;
+};
+
+type CashAccountBalance = Database["public"]["Views"]["cash_account_balances"]["Row"] & {
+  balance: number;
 };
 
 type Expense = {
@@ -113,13 +119,22 @@ const emptyRecurring: RecurringForm = {
   start_date: "",
 };
 
-function money(value: number | string | null | undefined) {
+function money(value: number | string | null | undefined, currencyCode: string | null = "PEN") {
   const amount = Number(value ?? 0);
-  return new Intl.NumberFormat("es-PE", {
-    style: "currency",
-    currency: "PEN",
-    minimumFractionDigits: 2,
-  }).format(Number.isFinite(amount) ? amount : 0);
+  const safeAmount = Number.isFinite(amount) ? amount : 0;
+  if (!currencyCode) {
+    return `${new Intl.NumberFormat("es-PE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(safeAmount)} · Moneda no definida`;
+  }
+  try {
+    return new Intl.NumberFormat("es-PE", {
+      style: "currency",
+      currency: currencyCode,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(safeAmount);
+  } catch {
+    return `${safeAmount.toFixed(2)} ${currencyCode}`;
+  }
 }
 
 function dateLabel(value: string | null | undefined) {
@@ -182,9 +197,10 @@ function methodLabel(value: string | null) {
 }
 
 export default function FinanzasPage() {
-  const [darkMode, setDarkMode] = useState(false);
+  const darkMode = useDarkMode();
   const [businessId, setBusinessId] = useState("");
   const [accounts, setAccounts] = useState<CashAccount[]>([]);
+  const [accountBalances, setAccountBalances] = useState<CashAccountBalance[]>([]);
   const [movements, setMovements] = useState<CashMovement[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [schedules, setSchedules] = useState<RecurringSchedule[]>([]);
@@ -203,25 +219,9 @@ export default function FinanzasPage() {
   const [payingExpense, setPayingExpense] = useState<Expense | null>(null);
   const [paymentMethod, setPaymentMethod] = useState("cash");
   const [cashAccountId, setCashAccountId] = useState("");
+  const [pendingRecurringGeneration, setPendingRecurringGeneration] = useState<{ scheduleId: string; description: string } | null>(null);
 
-  useEffect(() => {
-    setDarkMode(window.localStorage.getItem("elite-gamma-theme") === "dark");
-    const handleTheme = (event: Event) => {
-      const detail = (event as CustomEvent<{ darkMode?: boolean }>).detail;
-      setDarkMode(
-        typeof detail?.darkMode === "boolean"
-          ? detail.darkMode
-          : window.localStorage.getItem("elite-gamma-theme") === "dark"
-      );
-    };
-    window.addEventListener("elite-gamma-theme-change", handleTheme);
-    const today = localDateInputValue();
-    setExpenseForm((current) => ({ ...current, expense_date: current.expense_date || today }));
-    setRecurringForm((current) => ({ ...current, start_date: current.start_date || today }));
-    return () => window.removeEventListener("elite-gamma-theme-change", handleTheme);
-  }, []);
-
-  const loadData = useCallback(async (showSpinner = true) => {
+  const loadData = useCallback(async (showSpinner = true, generateDueExpenses = true): Promise<boolean> => {
     if (showSpinner) setLoading(true);
     setError("");
     try {
@@ -235,17 +235,24 @@ export default function FinanzasPage() {
       if (!business) throw new Error("No encontramos ELITE GAMMA asociado a tu usuario.");
       setBusinessId(business.id);
 
-      const { error: recurringError } = await supabase.rpc("generate_due_recurring_expenses", {
-        p_business_id: business.id,
-      });
-      if (recurringError) throw new Error(`Obligaciones recurrentes: ${recurringError.message}`);
+      if (generateDueExpenses) {
+        const { error: recurringError } = await supabase.rpc("generate_due_recurring_expenses", {
+          p_business_id: business.id,
+        });
+        if (recurringError) throw new Error(`Obligaciones recurrentes: ${recurringError.message}`);
+        setPendingRecurringGeneration(null);
+      }
 
-      const [accountsResult, movementsResult, expensesResult, schedulesResult, receivablesResult] = await Promise.all([
+      const [accountsResult, balancesResult, movementsResult, expensesResult, schedulesResult, receivablesResult] = await Promise.all([
         supabase
           .from("cash_accounts")
           .select("id,name,account_type,currency_code,is_active")
           .eq("business_id", business.id)
           .order("name", { ascending: true }),
+        supabase
+          .from("cash_account_balances")
+          .select("business_id,cash_account_id,cash_account_name,currency_code,is_active,balance,movement_count")
+          .eq("business_id", business.id),
         supabase
           .from("cash_movements")
           .select("id,cash_account_id,movement_type,direction,amount,effective_at,source_date,payment_method,external_reference,notes")
@@ -272,6 +279,7 @@ export default function FinanzasPage() {
       ]);
 
       if (accountsResult.error) throw new Error(`Cuentas de caja: ${accountsResult.error.message}`);
+      if (balancesResult.error) throw new Error(`Saldos de caja: ${balancesResult.error.message}`);
       if (movementsResult.error) throw new Error(`Movimientos de caja: ${movementsResult.error.message}`);
       if (expensesResult.error) throw new Error(`Gastos: ${expensesResult.error.message}`);
       if (schedulesResult.error) throw new Error(`Gastos recurrentes: ${schedulesResult.error.message}`);
@@ -279,13 +287,21 @@ export default function FinanzasPage() {
 
       const loadedAccounts = (accountsResult.data ?? []) as CashAccount[];
       setAccounts(loadedAccounts);
+      setAccountBalances((balancesResult.data ?? []).map((balance) => ({
+        ...balance,
+        balance: Number(balance.balance ?? 0),
+      })));
       setMovements((movementsResult.data ?? []) as CashMovement[]);
       setExpenses((expensesResult.data ?? []) as Expense[]);
       setSchedules((schedulesResult.data ?? []) as RecurringSchedule[]);
       setReceivables((receivablesResult.data ?? []) as Receivable[]);
-      setCashAccountId((current) => current || loadedAccounts.find((account) => account.is_active)?.id || "");
+      setCashAccountId((current) => loadedAccounts.some((account) => account.id === current && account.is_active && account.currency_code === "PEN")
+        ? current
+        : loadedAccounts.find((account) => account.is_active && account.currency_code === "PEN")?.id || "");
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo cargar Finanzas.");
+      return false;
     } finally {
       if (showSpinner) setLoading(false);
       setRefreshing(false);
@@ -293,19 +309,14 @@ export default function FinanzasPage() {
   }, []);
 
   useEffect(() => {
-    void loadData(true);
+    void Promise.resolve().then(() => loadData(true));
   }, [loadData]);
 
   const activeAccounts = useMemo(() => accounts.filter((account) => account.is_active), [accounts]);
-
-  const accountBalances = useMemo(() => {
-    return accounts.map((account) => {
-      const balance = movements
-        .filter((movement) => movement.cash_account_id === account.id)
-        .reduce((sum, movement) => sum + (movement.direction === "in" ? 1 : -1) * Number(movement.amount ?? 0), 0);
-      return { ...account, balance };
-    });
-  }, [accounts, movements]);
+  const activePenAccounts = useMemo(
+    () => activeAccounts.filter((account) => account.currency_code === "PEN"),
+    [activeAccounts]
+  );
 
   const totals = useMemo(() => {
     const activeExpenses = expenses.filter((expense) => expense.record_status === "recorded");
@@ -313,8 +324,13 @@ export default function FinanzasPage() {
     const confirmedExpenses = activeExpenses.filter((expense) => expense.payment_status === "confirmed");
     const unverifiedReceivables = receivables.filter((item) => item.record_status === "pending_confirmation");
     const confirmedReceivables = receivables.filter((item) => ["confirmed", "settled"].includes(item.record_status));
+    const cashByCurrency = new Map<string | null, number>();
+    for (const account of accountBalances) {
+      if (!account.is_active) continue;
+      cashByCurrency.set(account.currency_code, (cashByCurrency.get(account.currency_code) ?? 0) + account.balance);
+    }
     return {
-      cash: accountBalances.filter((account) => account.is_active).reduce((sum, account) => sum + account.balance, 0),
+      cashByCurrency: Array.from(cashByCurrency, ([currencyCode, balance]) => ({ currencyCode, balance })),
       pendingExpenses: pendingExpenses.reduce((sum, expense) => sum + Number(expense.amount), 0),
       pendingExpenseCount: pendingExpenses.length,
       confirmedExpenses: confirmedExpenses.reduce((sum, expense) => sum + Number(expense.amount), 0),
@@ -415,27 +431,78 @@ export default function FinanzasPage() {
     setSaving(true);
     setError("");
     setSuccess("");
+    const supabase = createClient();
+    const scheduleDescription = recurringForm.description.trim();
+    let scheduleId: string;
     try {
-      const supabase = createClient();
-      const { error: rpcError } = await supabase.rpc("create_recurring_expense_schedule", {
+      const { data, error: rpcError } = await supabase.rpc("create_recurring_expense_schedule", {
         p_business_id: businessId,
         p_schedule_code: "",
-        p_description: recurringForm.description.trim(),
+        p_description: scheduleDescription,
         p_category: recurringForm.category,
         p_amount: amount,
         p_frequency_months: months,
         p_start_date: recurringForm.start_date,
       });
       if (rpcError) throw new Error(rpcError.message);
+      scheduleId = data;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudo crear la obligación recurrente.");
+      setSaving(false);
+      return;
+    }
+
+    setRecurringModalOpen(false);
+    setRecurringForm(emptyRecurring);
+    setPendingRecurringGeneration({ scheduleId, description: scheduleDescription });
+    await loadData(false, false);
+
+    try {
       const { error: generateError } = await supabase.rpc("generate_due_recurring_expenses", {
         p_business_id: businessId,
       });
       if (generateError) throw new Error(generateError.message);
-      setRecurringModalOpen(false);
-      setSuccess("Obligacion recurrente creada. Sus vencimientos se registran como pendientes, nunca como pagos automaticos.");
-      await loadData(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "No se pudo crear la obligacion recurrente.");
+      const reloaded = await loadData(false, false);
+      setSuccess(reloaded
+        ? `La programación «${scheduleDescription}» quedó creada y aparece en Recurrentes.`
+        : `La programación «${scheduleDescription}» quedó creada, pero no se pudo recargar la lista.`);
+      setError(`Falta generar sus vencimientos: ${err instanceof Error ? err.message : "error de Supabase"}`);
+      setSaving(false);
+      return;
+    }
+
+    setPendingRecurringGeneration(null);
+    const reloaded = await loadData(false, false);
+    if (!reloaded) {
+      setError("La programación y sus vencimientos se generaron, pero no se pudo actualizar la lista. Usa Actualizar para recargarla.");
+    } else {
+      setSuccess("Obligación recurrente creada y vencimientos pendientes generados. No se registró ningún pago automático.");
+    }
+    setSaving(false);
+  }
+
+  async function retryRecurringGeneration() {
+    if (!businessId || !pendingRecurringGeneration) return;
+    setSaving(true);
+    setError("");
+    setSuccess("");
+    try {
+      const supabase = createClient();
+      const { error: generateError } = await supabase.rpc("generate_due_recurring_expenses", {
+        p_business_id: businessId,
+      });
+      if (generateError) throw new Error(generateError.message);
+      const scheduleDescription = pendingRecurringGeneration.description;
+      setPendingRecurringGeneration(null);
+      const reloaded = await loadData(false, false);
+      if (!reloaded) {
+        setError("Los vencimientos se generaron, pero no se pudo recargar la lista.");
+        return;
+      }
+      setSuccess(`Se generaron los vencimientos de «${scheduleDescription}» como gastos pendientes.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudieron generar los vencimientos.");
     } finally {
       setSaving(false);
     }
@@ -443,8 +510,8 @@ export default function FinanzasPage() {
 
   async function handleConfirmExpensePayment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!businessId || !payingExpense || !cashAccountId) {
-      setError("Selecciona una cuenta de caja activa.");
+    if (!businessId || !payingExpense || !activePenAccounts.some((account) => account.id === cashAccountId)) {
+      setError("Selecciona una cuenta de caja activa en PEN.");
       return;
     }
     const confirmed = window.confirm(`¿Confirmas que verificaste el pago de ${money(payingExpense.amount)} por “${payingExpense.description}” en tu aplicación bancaria o billetera? Esta acción registrará una salida real de caja.`);
@@ -549,12 +616,24 @@ export default function FinanzasPage() {
 
         {error && <div className={`rounded-lg border px-4 py-3 text-sm ${darkMode ? "border-red-900 bg-red-950/40 text-red-200" : "border-red-200 bg-red-50 text-red-700"}`}>{error}</div>}
         {success && <div className={`rounded-lg border px-4 py-3 text-sm ${darkMode ? "border-emerald-900 bg-emerald-950/30 text-emerald-200" : "border-emerald-200 bg-emerald-50 text-emerald-700"}`}>{success}</div>}
+        {pendingRecurringGeneration && (
+          <div role="alert" className={`flex flex-col gap-3 rounded-lg border px-4 py-3 sm:flex-row sm:items-center sm:justify-between ${darkMode ? "border-amber-800 bg-amber-950/30 text-amber-100" : "border-amber-300 bg-amber-50 text-amber-900"}`}>
+            <p className="text-sm">La programación «{pendingRecurringGeneration.description}» ya existe. Falta generar sus vencimientos.</p>
+            <button type="button" onClick={() => void retryRecurringGeneration()} disabled={saving} className={primaryButton}>
+              {saving ? "Generando…" : "Reintentar generación"}
+            </button>
+          </div>
+        )}
 
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <section className={`rounded-xl border p-4 ${card}`}>
             <p className={`text-xs ${muted}`}>Saldo disponible en caja</p>
-            <p className={`mt-2 text-2xl font-bold tabular-nums ${primary}`}>{money(totals.cash)}</p>
-            <p className={`mt-1 text-[10px] ${muted}`}>Suma de cuentas activas · movimientos confirmados</p>
+            <div className={`mt-2 flex flex-wrap gap-x-3 gap-y-1 text-lg font-bold tabular-nums ${primary}`}>
+              {totals.cashByCurrency.length === 0
+                ? <span>—</span>
+                : totals.cashByCurrency.map((entry) => <span key={entry.currencyCode ?? "undefined-currency"}>{money(entry.balance, entry.currencyCode)}</span>)}
+            </div>
+            <p className={`mt-1 text-[10px] ${muted}`}>Cuentas activas · saldos separados por moneda</p>
           </section>
           <section className={`rounded-xl border p-4 ${card}`}>
             <p className={`text-xs ${muted}`}>Gastos pendientes de pago</p>
@@ -598,12 +677,13 @@ export default function FinanzasPage() {
                     <span className={`text-[10px] ${muted}`}>{activeAccounts.length} activas</span>
                   </div>
                   <div className="mt-4 space-y-3">
-                    {accountBalances.length === 0 ? <p className={`py-8 text-center text-xs ${muted}`}>No hay cuentas de caja registradas.</p> : accountBalances.map((account) => (
-                      <div key={account.id} className={`flex items-center justify-between gap-3 rounded-lg p-3 ${darkMode ? "bg-[#101722]" : "bg-[#F8F9FB]"}`}>
-                        <div><p className={`text-sm font-semibold ${primary}`}>{account.name}</p><p className={`mt-1 text-[10px] ${muted}`}>{account.account_type === "cash" ? "Efectivo" : account.account_type === "mobile_wallet" ? "Billetera móvil" : "Banco"} · {account.is_active ? "Activa" : "Inactiva"}</p></div>
-                        <p className={`text-base font-bold tabular-nums ${primary}`}>{money(account.balance)}</p>
+                    {accountBalances.length === 0 ? <p className={`py-8 text-center text-xs ${muted}`}>No hay cuentas de caja registradas.</p> : accountBalances.map((balance, index) => {
+                      const account = accounts.find((item) => item.id === balance.cash_account_id);
+                      return <div key={balance.cash_account_id ?? `${balance.cash_account_name ?? "cuenta"}-${index}`} className={`flex items-center justify-between gap-3 rounded-lg p-3 ${darkMode ? "bg-[#101722]" : "bg-[#F8F9FB]"}`}>
+                        <div><p className={`text-sm font-semibold ${primary}`}>{balance.cash_account_name ?? "Cuenta"}</p><p className={`mt-1 text-[10px] ${muted}`}>{account?.account_type === "cash" ? "Efectivo" : account?.account_type === "mobile_wallet" ? "Billetera móvil" : "Banco"} · {balance.currency_code ?? "Moneda no definida"} · {balance.is_active ? "Activa" : "Inactiva"}</p></div>
+                        <p className={`text-base font-bold tabular-nums ${primary}`}>{money(balance.balance, balance.currency_code)}</p>
                       </div>
-                    ))}
+                    })}
                   </div>
                   <div className={`mt-5 border-t pt-4 ${darkMode ? "border-[#293241]" : "border-[#EAECF0]"}`}>
                     <p className={`text-xs ${muted}`}>Obligaciones recurrentes activas</p>
@@ -619,7 +699,7 @@ export default function FinanzasPage() {
                       const account = accounts.find((item) => item.id === movement.cash_account_id);
                       return <div key={movement.id} className="flex items-center justify-between gap-3 py-3">
                         <div className="min-w-0"><p className={`truncate text-xs font-semibold ${primary}`}>{movementLabel(movement.movement_type)}</p><p className={`mt-1 truncate text-[10px] ${muted}`}>{account?.name ?? "Cuenta"} · {dateTimeLabel(movement.effective_at)}</p></div>
-                        <p className={`shrink-0 text-sm font-bold tabular-nums ${movement.direction === "in" ? "text-emerald-500" : "text-rose-500"}`}>{movement.direction === "in" ? "+" : "−"}{money(movement.amount)}</p>
+                        <p className={`shrink-0 text-sm font-bold tabular-nums ${movement.direction === "in" ? "text-emerald-500" : "text-rose-500"}`}>{movement.direction === "in" ? "+" : "−"}{money(movement.amount, accountBalances.find((balance) => balance.cash_account_id === movement.cash_account_id)?.currency_code ?? null)}</p>
                       </div>;
                     })}
                   </div>
@@ -679,7 +759,7 @@ export default function FinanzasPage() {
             {activeTab === "movements" && (
               <section className={`overflow-hidden rounded-xl border ${card}`}>
                 <div className="border-b border-[#293241]/70 p-4"><h2 className={`text-sm font-bold ${primary}`}>Libro de caja</h2><p className={`mt-1 text-xs ${muted}`}>Historial de movimientos confirmados de todas las cuentas.</p></div>
-                {movements.length === 0 ? <div className={`p-12 text-center text-sm ${muted}`}>No hay movimientos de caja.</div> : <div className="overflow-x-auto"><table className="w-full min-w-[800px] text-left text-xs"><thead className={darkMode ? "bg-[#101722] text-[#A0ABBC]" : "bg-[#F8F9FB] text-[#737987]"}><tr><th className="px-4 py-3">FECHA Y CONCEPTO</th><th className="px-4 py-3">CUENTA</th><th className="px-4 py-3">MÉTODO</th><th className="px-4 py-3">REFERENCIA</th><th className="px-4 py-3 text-right">IMPORTE</th></tr></thead><tbody>{movements.map((movement) => { const account = accounts.find((item) => item.id === movement.cash_account_id); return <tr key={movement.id} className={`border-t ${darkMode ? "border-[#293241]" : "border-[#EAECF0]"}`}><td className="px-4 py-3"><p className={`font-semibold ${primary}`}>{movementLabel(movement.movement_type)}</p><p className={`mt-1 text-[10px] ${muted}`}>{dateTimeLabel(movement.effective_at)}</p><p className={`mt-1 max-w-md truncate text-[10px] ${muted}`}>{movement.notes || ""}</p></td><td className={`px-4 py-3 ${muted}`}>{account?.name ?? "Cuenta"}</td><td className={`px-4 py-3 ${muted}`}>{methodLabel(movement.payment_method)}</td><td className={`px-4 py-3 ${muted}`}>{movement.source_date ? dateLabel(movement.source_date) : movement.external_reference || "—"}</td><td className={`px-4 py-3 text-right font-bold tabular-nums ${movement.direction === "in" ? "text-emerald-500" : "text-rose-500"}`}>{movement.direction === "in" ? "+" : "−"}{money(movement.amount)}</td></tr>; })}</tbody></table></div>}
+                {movements.length === 0 ? <div className={`p-12 text-center text-sm ${muted}`}>No hay movimientos de caja.</div> : <div className="overflow-x-auto"><table className="w-full min-w-[800px] text-left text-xs"><thead className={darkMode ? "bg-[#101722] text-[#A0ABBC]" : "bg-[#F8F9FB] text-[#737987]"}><tr><th className="px-4 py-3">FECHA Y CONCEPTO</th><th className="px-4 py-3">CUENTA</th><th className="px-4 py-3">MÉTODO</th><th className="px-4 py-3">REFERENCIA</th><th className="px-4 py-3 text-right">IMPORTE</th></tr></thead><tbody>{movements.map((movement) => { const account = accounts.find((item) => item.id === movement.cash_account_id); const currencyCode = accountBalances.find((balance) => balance.cash_account_id === movement.cash_account_id)?.currency_code ?? null; return <tr key={movement.id} className={`border-t ${darkMode ? "border-[#293241]" : "border-[#EAECF0]"}`}><td className="px-4 py-3"><p className={`font-semibold ${primary}`}>{movementLabel(movement.movement_type)}</p><p className={`mt-1 text-[10px] ${muted}`}>{dateTimeLabel(movement.effective_at)}</p><p className={`mt-1 max-w-md truncate text-[10px] ${muted}`}>{movement.notes || ""}</p></td><td className={`px-4 py-3 ${muted}`}>{account?.name ?? "Cuenta"}</td><td className={`px-4 py-3 ${muted}`}>{methodLabel(movement.payment_method)}</td><td className={`px-4 py-3 ${muted}`}>{movement.source_date ? dateLabel(movement.source_date) : movement.external_reference || "—"}</td><td className={`px-4 py-3 text-right font-bold tabular-nums ${movement.direction === "in" ? "text-emerald-500" : "text-rose-500"}`}>{movement.direction === "in" ? "+" : "−"}{money(movement.amount, currencyCode)}</td></tr>; })}</tbody></table></div>}
               </section>
             )}
           </>
@@ -725,10 +805,10 @@ export default function FinanzasPage() {
           <form onSubmit={handleConfirmExpensePayment} className={`w-full max-w-md rounded-2xl border p-5 shadow-2xl ${card}`}>
             <div className="mb-4"><h2 className={`text-lg font-bold ${primary}`}>Confirmar pago</h2><p className={`mt-1 text-xs ${muted}`}>Estás por registrar una salida real de caja.</p></div>
             <div className={`rounded-lg p-3 ${darkMode ? "bg-[#101722]" : "bg-[#F8F9FB]"}`}><p className={`text-xs font-semibold ${primary}`}>{payingExpense.description}</p><p className={`mt-1 text-xl font-bold ${primary}`}>{money(payingExpense.amount)}</p></div>
-            <label className="mt-4 block"><span className={`mb-1 block text-xs font-semibold ${muted}`}>Cuenta de salida *</span><select required value={cashAccountId} onChange={(event) => setCashAccountId(event.target.value)} className={inputClass}>{activeAccounts.map((account) => <option key={account.id} value={account.id}>{account.name} · PEN</option>)}</select></label>
+            <label className="mt-4 block"><span className={`mb-1 block text-xs font-semibold ${muted}`}>Cuenta de salida *</span><select required value={cashAccountId} onChange={(event) => setCashAccountId(event.target.value)} className={inputClass} disabled={!activePenAccounts.length}>{activePenAccounts.map((account) => <option key={account.id} value={account.id}>{account.name} · {account.currency_code}</option>)}</select>{!activePenAccounts.length && <p className={`mt-2 text-xs ${muted}`}>No hay una cuenta activa en PEN para registrar esta salida.</p>}</label>
             <label className="mt-4 block"><span className={`mb-1 block text-xs font-semibold ${muted}`}>Medio de pago *</span><select value={paymentMethod} onChange={(event) => setPaymentMethod(event.target.value)} className={inputClass}><option value="cash">Efectivo</option><option value="yape">Yape</option><option value="plin">Plin</option><option value="bank_transfer">Transferencia bancaria</option><option value="other">Otro</option></select></label>
             <p className={`mt-4 text-[11px] leading-5 ${muted}`}>Solo continúa después de comprobar el cargo en tu propia aplicación o registro de efectivo.</p>
-            <div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setPayingExpense(null)} className={secondaryButton}>Volver</button><button type="submit" disabled={saving || !activeAccounts.length} className={primaryButton}>{saving ? "Confirmando…" : "Confirmar pago verificado"}</button></div>
+            <div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setPayingExpense(null)} className={secondaryButton}>Volver</button><button type="submit" disabled={saving || !activePenAccounts.some((account) => account.id === cashAccountId)} className={primaryButton}>{saving ? "Confirmando…" : "Confirmar pago verificado"}</button></div>
           </form>
         </div>
       )}

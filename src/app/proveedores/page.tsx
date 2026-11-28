@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { updateDarkMode, useDarkMode } from "@/lib/use-dark-mode";
+import Link from "next/link";
 
 type Supplier = {
   id: string;
@@ -45,11 +47,7 @@ export default function ProveedoresPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingSupplier, setEditingSupplier] = useState<Supplier | null>(null);
   const [form, setForm] = useState<SupplierForm>(emptyForm);
-  const [darkMode, setDarkMode] = useState(false);
-
-  useEffect(() => {
-    setDarkMode(window.localStorage.getItem("elite-gamma-theme") === "dark");
-  }, []);
+  const darkMode = useDarkMode();
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -82,7 +80,7 @@ export default function ProveedoresPage() {
   }, []);
 
   useEffect(() => {
-    void loadData();
+    void Promise.resolve().then(() => loadData());
   }, [loadData]);
 
   const activeCount = suppliers.filter((supplier) => supplier.is_active).length;
@@ -220,10 +218,10 @@ export default function ProveedoresPage() {
           <h1 className={`text-lg font-bold ${primary}`}>Proveedores</h1>
         </div>
         <div className="flex items-center gap-2">
-          <button type="button" onClick={() => { const next = !darkMode; setDarkMode(next); window.localStorage.setItem("elite-gamma-theme", next ? "dark" : "light"); }} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${darkMode ? "border-[#354153] bg-[#202938]" : "border-[#EAECF0] bg-white"}`}>
+          <button type="button" onClick={() => updateDarkMode(!darkMode)} className={`rounded-lg border px-3 py-2 text-xs font-semibold ${darkMode ? "border-[#354153] bg-[#202938]" : "border-[#EAECF0] bg-white"}`}>
             {darkMode ? "☀ Modo claro" : "☾ Modo oscuro"}
           </button>
-          <a href="/" className="rounded-lg bg-[#191D29] px-3 py-2 text-xs font-semibold text-white">Dashboard</a>
+          <Link href="/" className="rounded-lg bg-[#191D29] px-3 py-2 text-xs font-semibold text-white">Dashboard</Link>
         </div>
       </header>
 

@@ -1,8 +1,17 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { createClient } from "@/lib/supabase/client";
+import type { Database } from "@/lib/supabase/database";
 import { useDarkMode } from "@/lib/use-dark-mode";
+
+type FifoProductBalance = Database["public"]["Views"]["inventory_fifo_product_balances"]["Row"];
+type CostLayer = Database["public"]["Tables"]["inventory_cost_layers"]["Row"];
+type PendingCostLayer = CostLayer & {
+  productName: string;
+  movementType: string;
+  sourceReference: string | null;
+};
 
 type Product = {
   id: string;
@@ -57,6 +66,9 @@ type CountItem = {
   notes: string | null;
 };
 
+type CountItemSaveStatus = "saved" | "pending" | "failed";
+type CountSaveOutcome = { saved: number; failed: number; failedProducts: string[] };
+
 type Movement = {
   id: string;
   product_id: string;
@@ -108,16 +120,21 @@ export default function InventarioPage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [brands, setBrands] = useState<Brand[]>([]);
   const [stockRows, setStockRows] = useState<StockRow[]>([]);
+  const [fifoBalances, setFifoBalances] = useState<FifoProductBalance[]>([]);
+  const [pendingCostLayers, setPendingCostLayers] = useState<PendingCostLayer[]>([]);
   const [discrepancies, setDiscrepancies] = useState<Discrepancy[]>([]);
   const [movements, setMovements] = useState<Movement[]>([]);
   const [counts, setCounts] = useState<InventoryCount[]>([]);
   const [draftCount, setDraftCount] = useState<InventoryCount | null>(null);
   const [countItems, setCountItems] = useState<CountItem[]>([]);
+  const [countItemSaveStatus, setCountItemSaveStatus] = useState<Record<string, CountItemSaveStatus>>({});
+  const isMountedRef = useRef(false);
+  const dataRequestRef = useRef(0);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const [success, setSuccess] = useState("");
+  const [error, setErrorState] = useState("");
+  const [success, setSuccessState] = useState("");
   const [search, setSearch] = useState("");
   const [brandFilter, setBrandFilter] = useState("all");
   const [stockFilter, setStockFilter] = useState("all");
@@ -126,6 +143,16 @@ export default function InventarioPage() {
   const [confirmComplete, setConfirmComplete] = useState(false);
   const [confirmationText, setConfirmationText] = useState("");
   const [activeTab, setActiveTab] = useState<"stock" | "discrepancies" | "movements" | "history">("stock");
+  const [reviewLayerId, setReviewLayerId] = useState("");
+  const [reviewCost, setReviewCost] = useState("");
+  const [reviewStatus, setReviewStatus] = useState<"documented" | "verified">("documented");
+  const [reviewJustification, setReviewJustification] = useState("");
+  const setError = useCallback((message: string) => {
+    if (isMountedRef.current) setErrorState(message);
+  }, []);
+  const setSuccess = useCallback((message: string) => {
+    if (isMountedRef.current) setSuccessState(message);
+  }, []);
 
   const surface = darkMode
     ? "border-[#293241] bg-[#171D28]"
@@ -163,7 +190,7 @@ export default function InventarioPage() {
       if (businessError) throw new Error(businessError.message);
       if (!business) throw new Error("No encontramos un negocio asociado a tu cuenta.");
 
-      const [productsResult, brandsResult, stockResult, discrepanciesResult, movementsResult, countsResult, draftResult] = await Promise.all([
+      const [productsResult, brandsResult, stockResult, fifoResult, discrepanciesResult, movementsResult, countsResult, draftResult] = await Promise.all([
         supabase
           .from("products")
           .select("id, sku, name, model_name, color, brand_id, minimum_stock, cost_price, inventory_status, cost_status")
@@ -178,6 +205,10 @@ export default function InventarioPage() {
         supabase
           .from("product_stock")
           .select("product_id, stock_quantity, inventory_status, cost_status")
+          .eq("business_id", business.id),
+        supabase
+          .from("inventory_fifo_product_balances")
+          .select("business_id,product_id,product_name,stock_quantity,layer_quantity,quantity_difference,valued_quantity,inventory_value_pen,pending_quantity,pending_candidate_value_pen,unknown_pending_quantity")
           .eq("business_id", business.id),
         supabase
           .from("inventory_discrepancies")
@@ -209,6 +240,7 @@ export default function InventarioPage() {
       if (productsResult.error) throw new Error(`Productos: ${productsResult.error.message}`);
       if (brandsResult.error) throw new Error(`Marcas: ${brandsResult.error.message}`);
       if (stockResult.error) throw new Error(`Stock: ${stockResult.error.message}`);
+      if (fifoResult.error) throw new Error(`Capas FIFO: ${fifoResult.error.message}`);
       if (discrepanciesResult.error) throw new Error(`Discrepancias: ${discrepanciesResult.error.message}`);
       if (movementsResult.error) throw new Error(`Movimientos: ${movementsResult.error.message}`);
       if (countsResult.error) throw new Error(`Historial de conteos: ${countsResult.error.message}`);
@@ -219,6 +251,8 @@ export default function InventarioPage() {
         minimum_stock: Number(row.minimum_stock ?? 0),
         cost_price: Number(row.cost_price ?? 0),
       })) as Product[];
+      const activeProductIds = new Set(products.map((product) => product.id));
+      const fifoBalances = (fifoResult.data ?? []).filter((balance) => activeProductIds.has(balance.product_id)) as FifoProductBalance[];
       const brands = (brandsResult.data ?? []) as Brand[];
       const stockRows = (stockResult.data ?? []).map((row) => ({
         ...row,
@@ -235,6 +269,53 @@ export default function InventarioPage() {
         quantity_delta: Number(row.quantity_delta),
         unit_cost: row.unit_cost === null ? null : Number(row.unit_cost),
       })) as Movement[];
+      const pendingLayerRows: CostLayer[] = [];
+      for (let offset = 0; ; offset += 500) {
+        const { data, error: layersError } = await supabase
+          .from("inventory_cost_layers")
+          .select("id,fifo_sequence,business_id,product_id,source_movement_id,origin_sale_item_id,quantity_original,quantity_remaining,unit_cost_pen,cost_status,received_at,created_at")
+          .eq("business_id", business.id)
+          .eq("cost_status", "pending_review")
+          .order("fifo_sequence", { ascending: true })
+          .range(offset, offset + 499);
+        if (layersError) throw new Error(`Costos pendientes: ${layersError.message}`);
+        pendingLayerRows.push(...(data ?? []) as CostLayer[]);
+        if (!data || data.length < 500) break;
+      }
+      const sourceMovementMap = new Map<string, { movementType: string; sourceReference: string | null }>();
+      const pendingProductNames = new Map(products.map((product) => [product.id, product.name]));
+      for (let index = 0; index < pendingLayerRows.length; index += 100) {
+        const layerBatch = pendingLayerRows.slice(index, index + 100);
+        const sourceMovementIds = layerBatch.map((layer) => layer.source_movement_id);
+        const productIds = [...new Set(layerBatch.map((layer) => layer.product_id))];
+        const [sourceResult, productNameResult] = await Promise.all([
+          supabase
+            .from("stock_movements")
+            .select("id,movement_type,source_reference")
+            .eq("business_id", business.id)
+            .in("id", sourceMovementIds),
+          supabase
+            .from("products")
+            .select("id,name")
+            .eq("business_id", business.id)
+            .in("id", productIds),
+        ]);
+        if (sourceResult.error) throw new Error(`Origen de capas: ${sourceResult.error.message}`);
+        if (productNameResult.error) throw new Error(`Productos de capas: ${productNameResult.error.message}`);
+        for (const movement of sourceResult.data ?? []) {
+          sourceMovementMap.set(movement.id, { movementType: movement.movement_type, sourceReference: movement.source_reference });
+        }
+        for (const product of productNameResult.data ?? []) pendingProductNames.set(product.id, product.name);
+      }
+      const pendingCostLayers = pendingLayerRows.map((layer) => {
+        const source = sourceMovementMap.get(layer.source_movement_id);
+        return {
+          ...layer,
+          productName: pendingProductNames.get(layer.product_id) ?? `Producto ${layer.product_id.slice(0, 8)}`,
+          movementType: source?.movementType ?? "unknown",
+          sourceReference: source?.sourceReference ?? null,
+        };
+      });
       const counts = (countsResult.data ?? []) as InventoryCount[];
       const draftCount = (draftResult.data ?? null) as InventoryCount | null;
       const countItems = draftResult.data
@@ -247,6 +328,8 @@ export default function InventarioPage() {
         products,
         brands,
         stockRows,
+        fifoBalances,
+        pendingCostLayers,
         discrepancies,
         movements,
         counts,
@@ -264,43 +347,104 @@ export default function InventarioPage() {
     setProducts(data.products);
     setBrands(data.brands);
     setStockRows(data.stockRows);
+    setFifoBalances(data.fifoBalances);
+    setPendingCostLayers(data.pendingCostLayers);
     setDiscrepancies(data.discrepancies);
     setMovements(data.movements);
     setCounts(data.counts);
     setDraftCount(data.draftCount);
     setCountItems(data.countItems);
+    setCountItemSaveStatus(data.countItems.reduce<Record<string, CountItemSaveStatus>>((status, item) => {
+      status[item.id] = "saved";
+      return status;
+    }, {}));
   }, []);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (): Promise<boolean> => {
+    if (!isMountedRef.current) return false;
+    const requestId = ++dataRequestRef.current;
     setLoading(true);
     setError("");
     try {
-      applyData(await fetchData());
+      const data = await fetchData();
+      if (!isMountedRef.current || requestId !== dataRequestRef.current) return false;
+      applyData(data);
+      return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "No se pudo cargar el inventario.");
+      if (requestId !== dataRequestRef.current) return false;
+      if (isMountedRef.current) setError(err instanceof Error ? err.message : "No se pudo cargar el inventario.");
+      return false;
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && requestId === dataRequestRef.current) setLoading(false);
     }
-  }, [applyData, fetchData]);
+  }, [applyData, fetchData, setError]);
 
   useEffect(() => {
+    isMountedRef.current = true;
+    const requestId = ++dataRequestRef.current;
     let active = true;
     void fetchData()
       .then((data) => {
-        if (active) applyData(data);
+        if (active && requestId === dataRequestRef.current) applyData(data);
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : "No se pudo cargar el inventario.");
+        if (active && requestId === dataRequestRef.current) setError(err instanceof Error ? err.message : "No se pudo cargar el inventario.");
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (active && requestId === dataRequestRef.current) setLoading(false);
       });
     return () => {
       active = false;
+      isMountedRef.current = false;
+      dataRequestRef.current += 1;
     };
-  }, [applyData, fetchData]);
+  }, [applyData, fetchData, setError]);
 
   const refreshData = loadData;
+
+  async function handleReviewLayer(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!businessId || !reviewLayerId || saving) return;
+    const unitCost = Number(reviewCost);
+    if (!Number.isFinite(unitCost) || unitCost < 0) {
+      setError("Ingresa un costo confirmado finito e igual o mayor que cero.");
+      return;
+    }
+    if (!reviewJustification.trim()) {
+      setError("Escribe la justificación documental de la revisión.");
+      return;
+    }
+
+    setSaving(true);
+    setError("");
+    setSuccess("");
+    try {
+      const supabase = createClient();
+      const { error: reviewError } = await supabase.rpc("review_inventory_cost_layer", {
+        p_business_id: businessId,
+        p_layer_id: reviewLayerId,
+        p_unit_cost_pen: unitCost,
+        p_cost_status: reviewStatus,
+        p_justification: reviewJustification.trim(),
+      });
+      if (reviewError) throw new Error(reviewError.message);
+
+      const refreshed = await loadData();
+      if (!isMountedRef.current) return;
+      if (!refreshed) {
+        setError("La revisión se guardó, pero no se pudo recargar el inventario. Actualiza la página para ver el resultado.");
+        return;
+      }
+      setReviewLayerId("");
+      setReviewCost("");
+      setReviewJustification("");
+      setSuccess("Costo revisado y propagado a las ventas y devoluciones relacionadas.");
+    } catch (reviewFailure) {
+      setError(reviewFailure instanceof Error ? reviewFailure.message : "No se pudo revisar el costo de la capa.");
+    } finally {
+      if (isMountedRef.current) setSaving(false);
+    }
+  }
 
   const stockMap = useMemo(
     () => new Map(stockRows.map((row) => [row.product_id, row.stock_quantity])),
@@ -328,10 +472,14 @@ export default function InventarioPage() {
   }, [products, stockMap, search, brandFilter, stockFilter, inventoryFilter]);
 
   const totalUnits = stockRows.reduce((sum, row) => sum + row.stock_quantity, 0);
-  const inventoryValue = products.reduce(
-    (sum, product) => sum + (stockMap.get(product.id) ?? 0) * product.cost_price,
-    0
-  );
+  const inventoryValue = fifoBalances.reduce((sum, balance) => sum + Number(balance.inventory_value_pen ?? 0), 0);
+  const pendingCostUnits = fifoBalances.reduce((sum, balance) => sum + Number(balance.pending_quantity ?? 0), 0);
+  const hasPendingCandidateValue = fifoBalances.some((balance) => balance.pending_candidate_value_pen !== null);
+  const pendingCandidateValue = fifoBalances.reduce((sum, balance) => sum + (balance.pending_candidate_value_pen === null ? 0 : Number(balance.pending_candidate_value_pen)), 0);
+  const unknownCostUnits = fifoBalances.reduce((sum, balance) => sum + Number(balance.unknown_pending_quantity ?? 0), 0);
+  const fifoQuantityMismatchCount = fifoBalances.filter((balance) => balance.quantity_difference !== 0).length;
+  const selectedCostLayer = pendingCostLayers.find((layer) => layer.id === reviewLayerId) ?? null;
+  const selectedLayerCostDerivesFromSale = Boolean(selectedCostLayer?.origin_sale_item_id);
   const pendingInventory = products.filter((product) => product.inventory_status !== "verified").length;
   const pendingDiscrepancies = discrepancies.filter((row) => row.status === "pending_identification").length;
   const countedItems = countItems.filter((item) => item.counted_quantity !== null).length;
@@ -339,8 +487,10 @@ export default function InventarioPage() {
     (item) => item.counted_quantity !== null && item.counted_quantity !== item.system_quantity
   ).length;
   const allItemsCounted = countItems.length > 0 && countedItems === countItems.length;
+  const hasUnsavedCountItems = countItems.some((item) => countItemSaveStatus[item.id] !== "saved");
 
   function updateCountItem(itemId: string, field: "counted_quantity" | "notes", value: string) {
+    setCountItemSaveStatus((current) => ({ ...current, [itemId]: "pending" }));
     setCountItems((current) => current.map((item) => {
       if (item.id !== itemId) return item;
       if (field === "counted_quantity") {
@@ -364,53 +514,63 @@ export default function InventarioPage() {
       });
       if (rpcError) throw new Error(rpcError.message);
       const countId = data as string;
-      await refreshData();
+      if (!isMountedRef.current || !(await refreshData())) return;
       setCountNotes("");
       setActiveTab("stock");
       setSuccess(`Conteo iniciado correctamente. Referencia: ${countId.slice(0, 8)}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo iniciar el conteo.");
     } finally {
-      setSaving(false);
+      if (isMountedRef.current) setSaving(false);
     }
   }
 
-  async function saveCountItems(): Promise<boolean> {
-    if (!businessId || !draftCount) return false;
+  async function saveCountItems(): Promise<CountSaveOutcome | null> {
+    if (!businessId || !draftCount) return null;
     const invalid = countItems.some((item) =>
       item.counted_quantity !== null &&
       (!Number.isInteger(item.counted_quantity) || item.counted_quantity < 0)
     );
     if (invalid) {
       setError("Las cantidades físicas deben ser números enteros iguales o mayores a cero.");
-      return false;
+      return null;
     }
 
     const supabase = createClient();
-    for (const item of countItems) {
+    const pendingItems = countItems.filter((item) => countItemSaveStatus[item.id] !== "saved");
+    let saved = 0;
+    const failedProducts: string[] = [];
+    for (const item of pendingItems) {
+      if (!isMountedRef.current) return null;
+      const product = products.find((row) => row.id === item.product_id);
       // La tabla no concede UPDATE directo a authenticated.
       // Guardamos cada línea mediante la RPC que valida propietario,
       // estado draft y pertenencia del producto al conteo.
-      const { error: updateError } = await supabase.rpc(
-        "set_inventory_count_item",
-        {
-          p_business_id: businessId,
-          p_count_id: draftCount.id,
-          p_product_id: item.product_id,
-          p_counted_quantity: item.counted_quantity,
-          ...(item.notes ? { p_notes: item.notes } : {}),
-        }
-      );
-
-      if (updateError) {
-        const product = products.find((row) => row.id === item.product_id);
-        setError(
-          `No se pudo guardar el conteo de ${product?.name ?? "uno de los productos"}: ${updateError.message}`
+      try {
+        const { error: updateError } = await supabase.rpc(
+          "set_inventory_count_item",
+          {
+            p_business_id: businessId,
+            p_count_id: draftCount.id,
+            p_product_id: item.product_id,
+            p_counted_quantity: item.counted_quantity,
+            ...(item.notes ? { p_notes: item.notes } : {}),
+          }
         );
-        return false;
+        if (!isMountedRef.current) return null;
+        if (updateError) throw new Error(updateError.message);
+        saved += 1;
+        setCountItemSaveStatus((current) => ({ ...current, [item.id]: "saved" }));
+      } catch {
+        if (!isMountedRef.current) return null;
+        failedProducts.push(product?.name ?? item.product_id);
+        setCountItemSaveStatus((current) => ({ ...current, [item.id]: "failed" }));
       }
     }
-    return true;
+    if (failedProducts.length > 0) {
+      setError(`Se guardaron ${saved} línea(s). Fallaron ${failedProducts.length}: ${failedProducts.join(", ")}. Reintenta las líneas pendientes.`);
+    }
+    return { saved, failed: failedProducts.length, failedProducts };
   }
 
   async function handleSaveCount() {
@@ -418,14 +578,14 @@ export default function InventarioPage() {
     setError("");
     setSuccess("");
     try {
-      const saved = await saveCountItems();
-      if (!saved) return;
+      const outcome = await saveCountItems();
+      if (!outcome || outcome.failed > 0 || !isMountedRef.current) return;
+      if (!(await refreshData())) return;
       setSuccess("Conteo guardado como borrador. Todavía no se modificó el stock.");
-      await refreshData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo guardar el conteo.");
     } finally {
-      setSaving(false);
+      if (isMountedRef.current) setSaving(false);
     }
   }
 
@@ -435,8 +595,8 @@ export default function InventarioPage() {
     setError("");
     setSuccess("");
     try {
-      const saved = await saveCountItems();
-      if (!saved) return;
+      const outcome = await saveCountItems();
+      if (!outcome || outcome.failed > 0 || !isMountedRef.current) return;
 
       const supabase = createClient();
       const { error: rpcError } = await supabase.rpc("complete_inventory_count", {
@@ -444,16 +604,17 @@ export default function InventarioPage() {
         p_count_id: draftCount.id,
       });
       if (rpcError) throw new Error(rpcError.message);
+      if (!isMountedRef.current) return;
 
       setConfirmComplete(false);
       setConfirmationText("");
-      setSuccess("Conteo completado. Las diferencias se registraron en el historial de movimientos.");
+      if (!(await refreshData())) return;
       setActiveTab("movements");
-      await refreshData();
+      setSuccess("Conteo completado. Las diferencias se registraron en el historial de movimientos.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo completar el conteo.");
     } finally {
-      setSaving(false);
+      if (isMountedRef.current) setSaving(false);
     }
   }
 
@@ -474,12 +635,12 @@ export default function InventarioPage() {
         p_count_id: draftCount.id,
       });
       if (rpcError) throw new Error(rpcError.message);
+      if (!isMountedRef.current || !(await refreshData())) return;
       setSuccess("Conteo cancelado. El historial se conservó sin modificar el stock.");
-      await refreshData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo cancelar el conteo.");
     } finally {
-      setSaving(false);
+      if (isMountedRef.current) setSaving(false);
     }
   }
 
@@ -497,7 +658,7 @@ export default function InventarioPage() {
           <button
             type="button"
             onClick={() => void refreshData()}
-            disabled={loading || saving}
+            disabled={loading || saving || hasUnsavedCountItems}
             className={`rounded-lg border px-4 py-2.5 text-sm font-semibold ${surface} disabled:opacity-50`}
           >
             ↻ Actualizar datos
@@ -514,6 +675,7 @@ export default function InventarioPage() {
             {success}
           </div>
         )}
+        {hasUnsavedCountItems && <p role="status" className="mb-5 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-600">Hay líneas de conteo pendientes. Guarda o reintenta esas líneas antes de actualizar para conservar los cambios locales.</p>}
 
         <section className="mb-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
           {[
@@ -533,14 +695,60 @@ export default function InventarioPage() {
         <div className={`mb-6 rounded-xl border p-5 ${surface}`}>
           <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
             <div>
-              <h3 className="text-sm font-bold">Valoración informativa del inventario</h3>
+              <h3 className="text-sm font-bold">Inventario valorizado por FIFO</h3>
               <p className={`mt-1 text-xs ${mutedText}`}>
-                Basada en costos registrados; no equivale a una valoración contable auditada.
+                Solo incluye capas con costo documentado o verificado. Las capas pendientes se presentan aparte.
               </p>
             </div>
             <p className="text-2xl font-bold tabular-nums">{money(inventoryValue)}</p>
           </div>
+          <div className={`mt-4 grid gap-2 border-t pt-4 text-xs sm:grid-cols-3 ${darkMode ? "border-[#293241] text-[#A0ABBC]" : "border-[#EAECF0] text-[#737987]"}`}>
+            <p>{pendingCostUnits} unidades con costo pendiente.</p>
+            <p>{unknownCostUnits > 0
+              ? `${unknownCostUnits} unidades sin costo asignado.${hasPendingCandidateValue ? ` Valor provisional conocido: ${money(pendingCandidateValue)}.` : ""}`
+              : hasPendingCandidateValue ? `Costo provisional pendiente: ${money(pendingCandidateValue)}.` : "No hay costos pendientes de revisión."}</p>
+            <p>{fifoQuantityMismatchCount > 0 ? `Revisar: ${fifoQuantityMismatchCount} productos con diferencia entre ledger y capas.` : "Cantidades de capas coinciden con movimientos."}</p>
+          </div>
         </div>
+
+        <section className={`mb-6 rounded-xl border p-5 ${surface}`}>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold">Capas con costo pendiente de revisión</h3>
+              <p className={`mt-1 text-xs ${mutedText}`}>Confirma un costo solo con respaldo. Cada revisión registra usuario, fecha, estado anterior y justificación.</p>
+            </div>
+            <span className="rounded-full bg-amber-500/10 px-2.5 py-1 text-[10px] font-semibold text-amber-600">{pendingCostLayers.length} pendientes</span>
+          </div>
+          {pendingCostLayers.length === 0 ? (
+            <p className={`mt-4 text-xs ${mutedText}`}>No hay capas pendientes de revisión.</p>
+          ) : (
+            <div className="mt-4 overflow-x-auto">
+              <table className="w-full min-w-[900px] text-left text-xs">
+                <thead><tr className={`border-b text-[10px] uppercase tracking-wide ${darkMode ? "border-[#354153] text-[#A0ABBC]" : "border-[#EAECF0] text-[#9297A3]"}`}>
+                  <th className="pb-2 pr-3">Producto / origen</th><th className="pb-2 pr-3">Entrada</th><th className="pb-2 pr-3">Cantidad</th><th className="pb-2 pr-3">Costo candidato</th><th className="pb-2 pr-3">Estado</th><th className="pb-2">Acción</th>
+                </tr></thead>
+                <tbody>{pendingCostLayers.map((layer) => (
+                  <tr key={layer.id} className={`border-b last:border-0 ${darkMode ? "border-[#293241]" : "border-[#F0F1F4]"}`}>
+                    <td className="py-3 pr-3"><p className="font-semibold">{layer.productName}</p><p className={`mt-1 text-[10px] ${mutedText}`}>{movementLabels[layer.movementType] ?? layer.movementType} · {layer.sourceReference ?? layer.source_movement_id}</p></td>
+                    <td className="py-3 pr-3">{dateTime(layer.received_at)}</td>
+                    <td className="py-3 pr-3">{layer.quantity_original} original · {layer.quantity_remaining} restante</td>
+                    <td className="py-3 pr-3">{layer.unit_cost_pen === null ? "Sin costo candidato" : money(Number(layer.unit_cost_pen))}</td>
+                    <td className="py-3 pr-3">Pendiente de revisión</td>
+                    <td className="py-3">{layer.origin_sale_item_id ? <span className="text-[10px] text-amber-600">Deriva del costo de venta original</span> : <button type="button" onClick={() => { setReviewLayerId(layer.id); setReviewCost(layer.unit_cost_pen === null ? "" : String(layer.unit_cost_pen)); setReviewStatus("documented"); setReviewJustification(""); }} className={`rounded-lg border px-3 py-2 font-semibold ${darkMode ? "border-[#354153]" : "border-[#E5E7EB]"}`}>Revisar</button>}</td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
+          )}
+          {selectedCostLayer && selectedLayerCostDerivesFromSale && <p className="mt-4 rounded-lg bg-amber-500/10 p-3 text-xs text-amber-600">Esta capa recupera el costo de una venta. Revisa las capas de costo originales; la validación se propagará automáticamente a esta devolución y a las ventas que la hayan consumido.</p>}
+          {selectedCostLayer && !selectedLayerCostDerivesFromSale && <form onSubmit={handleReviewLayer} className={`mt-4 grid gap-3 rounded-lg border p-4 sm:grid-cols-2 ${darkMode ? "border-[#354153] bg-[#101722]" : "border-[#EAECF0] bg-[#FAFBFC]"}`}>
+            <div className="sm:col-span-2"><p className="text-xs font-bold">Validar costo · {selectedCostLayer.productName}</p><p className={`mt-1 text-[10px] ${mutedText}`}>Origen {selectedCostLayer.source_movement_id} · {selectedCostLayer.quantity_remaining} unidades restantes · candidato {selectedCostLayer.unit_cost_pen === null ? "no disponible" : money(Number(selectedCostLayer.unit_cost_pen))}</p></div>
+            <label><span className={`mb-1 block text-[10px] font-semibold ${mutedText}`}>Costo confirmado por unidad (PEN)</span><input required type="number" min="0" step="0.0001" value={reviewCost} onChange={(event) => setReviewCost(event.target.value)} className={inputStyle} /></label>
+            <label><span className={`mb-1 block text-[10px] font-semibold ${mutedText}`}>Estado documental</span><select value={reviewStatus} onChange={(event) => setReviewStatus(event.target.value as "documented" | "verified")} className={inputStyle}><option value="documented">Documentado</option><option value="verified">Verificado</option></select></label>
+            <label className="sm:col-span-2"><span className={`mb-1 block text-[10px] font-semibold ${mutedText}`}>Justificación *</span><textarea required minLength={3} rows={2} value={reviewJustification} onChange={(event) => setReviewJustification(event.target.value)} className={inputStyle} placeholder="Referencia del comprobante o evidencia revisada" /></label>
+            <div className="flex gap-2 sm:col-span-2"><button type="submit" disabled={saving} className="rounded-lg bg-[#D98B3C] px-4 py-2.5 text-xs font-bold text-white disabled:opacity-50">{saving ? "Guardando…" : "Confirmar costo"}</button><button type="button" disabled={saving} onClick={() => setReviewLayerId("")} className={`rounded-lg border px-4 py-2.5 text-xs font-semibold ${darkMode ? "border-[#354153]" : "border-[#E5E7EB]"}`}>Cancelar</button></div>
+          </form>}
+        </section>
 
         {draftCount ? (
           <section className={`mb-6 rounded-xl border p-5 sm:p-6 ${surface}`}>
@@ -588,6 +796,7 @@ export default function InventarioPage() {
                             type="number"
                             min="0"
                             step="1"
+                            disabled={saving}
                             value={item.counted_quantity ?? ""}
                             onChange={(event) => updateCountItem(item.id, "counted_quantity", event.target.value)}
                             placeholder="Contar"
@@ -604,11 +813,17 @@ export default function InventarioPage() {
                         <td className="py-3">
                           <input
                             aria-label={`Observación de ${product?.name ?? "producto"}`}
+                            disabled={saving}
                             value={item.notes ?? ""}
                             onChange={(event) => updateCountItem(item.id, "notes", event.target.value)}
                             placeholder="Opcional"
                             className={`${inputStyle} min-w-[150px]`}
                           />
+                          <p className={`mt-1 text-[10px] ${countItemSaveStatus[item.id] === "saved" ? "text-emerald-500" : countItemSaveStatus[item.id] === "failed" ? "text-rose-500" : "text-amber-500"}`}>
+                            {countItemSaveStatus[item.id] === "saved"
+                              ? item.counted_quantity === null ? "Guardado · aún sin contar" : "Guardado"
+                              : countItemSaveStatus[item.id] === "failed" ? "No guardado · pendiente de reintento" : "Pendiente de guardar"}
+                          </p>
                         </td>
                       </tr>
                     );
@@ -737,7 +952,7 @@ export default function InventarioPage() {
                             <span className={`ml-1 text-[10px] ${mutedText}`}>unid.</span>
                           </td>
                           <td className={`px-4 py-4 text-xs ${mutedText}`}>{product.minimum_stock}</td>
-                          <td className={`px-4 py-4 text-xs ${mutedText}`}>{money(product.cost_price)}{product.cost_status !== "verified" && <p className="mt-1 text-[10px] text-amber-500">Costo por validar</p>}</td>
+                          <td className={`px-4 py-4 text-xs ${mutedText}`}>{money(product.cost_price)}<p className="mt-1 text-[10px] text-amber-500">Costo de catálogo, no FIFO · {product.cost_status === "verified" ? "verificado" : product.cost_status === "documented" ? "documentado" : "por revisar"}</p></td>
                           <td className="px-5 py-4">
                             <span className={`rounded-full px-2.5 py-1 text-[10px] font-semibold ${product.inventory_status === "verified" ? "bg-green-500/10 text-green-500" : "bg-amber-500/10 text-amber-500"}`}>
                               {product.inventory_status === "verified" ? "Verificado" : "Pendiente"}

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { useDarkMode } from "@/lib/use-dark-mode";
 
 type Customer = {
   id: string;
@@ -88,7 +89,7 @@ function channelLabel(channel: string) {
 }
 
 export default function ClientesPage() {
-  const [darkMode, setDarkMode] = useState(false);
+  const darkMode = useDarkMode();
   const [businessId, setBusinessId] = useState("");
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [sales, setSales] = useState<CustomerSale[]>([]);
@@ -101,16 +102,6 @@ export default function ClientesPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [form, setForm] = useState<CustomerForm>(emptyForm);
-
-  useEffect(() => {
-    setDarkMode(window.localStorage.getItem("elite-gamma-theme") === "dark");
-    const handleTheme = (event: Event) => {
-      const detail = (event as CustomEvent<{ darkMode?: boolean }>).detail;
-      setDarkMode(typeof detail?.darkMode === "boolean" ? detail.darkMode : window.localStorage.getItem("elite-gamma-theme") === "dark");
-    };
-    window.addEventListener("elite-gamma-theme-change", handleTheme);
-    return () => window.removeEventListener("elite-gamma-theme-change", handleTheme);
-  }, []);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -155,7 +146,7 @@ export default function ClientesPage() {
   }, []);
 
   useEffect(() => {
-    void loadData();
+    void Promise.resolve().then(() => loadData());
   }, [loadData]);
 
   const filteredCustomers = useMemo(() => {

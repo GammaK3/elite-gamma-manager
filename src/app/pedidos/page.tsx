@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { useDarkMode } from "@/lib/use-dark-mode";
 
 type Sale = {
   id: string;
@@ -154,7 +155,7 @@ function getOperationalGroup(sale: Sale, delivery: Delivery | undefined) {
 }
 
 export default function PedidosPage() {
-  const [darkMode, setDarkMode] = useState(false);
+  const darkMode = useDarkMode();
   const [businessId, setBusinessId] = useState("");
   const [businessName, setBusinessName] = useState("ELITE GAMMA");
   const [sales, setSales] = useState<Sale[]>([]);
@@ -172,16 +173,6 @@ export default function PedidosPage() {
   const [deliveryEditing, setDeliveryEditing] = useState(false);
   const [driverReference, setDriverReference] = useState("");
   const [deliveryForm, setDeliveryForm] = useState<DeliveryForm>(emptyDeliveryForm);
-
-  useEffect(() => {
-    setDarkMode(window.localStorage.getItem("elite-gamma-theme") === "dark");
-    const handleThemeChange = (event: Event) => {
-      const customEvent = event as CustomEvent<{ darkMode: boolean }>;
-      setDarkMode(Boolean(customEvent.detail?.darkMode));
-    };
-    window.addEventListener("elite-gamma-theme-change", handleThemeChange);
-    return () => window.removeEventListener("elite-gamma-theme-change", handleThemeChange);
-  }, []);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -231,7 +222,7 @@ export default function PedidosPage() {
     }
   }, []);
 
-  useEffect(() => { void loadData(); }, [loadData]);
+  useEffect(() => { void Promise.resolve().then(() => loadData()); }, [loadData]);
 
   const selectedSale = useMemo(
     () => sales.find((sale) => sale.id === selectedSaleId) ?? null,
@@ -267,28 +258,37 @@ export default function PedidosPage() {
   }, [businessId]);
 
   useEffect(() => {
-    if (businessId && selectedSaleId) void loadItems(selectedSaleId);
-    else setItems([]);
+    if (businessId && selectedSaleId) {
+      void Promise.resolve().then(() => loadItems(selectedSaleId));
+    }
   }, [businessId, selectedSaleId, loadItems]);
 
   useEffect(() => {
+    let active = true;
     if (!selectedSale) {
-      setDeliveryForm(emptyDeliveryForm);
-      setDriverReference("");
-      setDeliveryEditing(false);
-      return;
+      void Promise.resolve().then(() => {
+        if (!active) return;
+        setDeliveryForm(emptyDeliveryForm);
+        setDriverReference("");
+        setDeliveryEditing(false);
+      });
+      return () => { active = false; };
     }
     const delivery = deliveries.find((item) => item.sale_id === selectedSale.id);
-    setDeliveryForm({
-      recipient_name: delivery?.recipient_name ?? selectedCustomer?.full_name ?? "",
-      recipient_phone: delivery?.recipient_phone ?? selectedCustomer?.phone ?? "",
-      delivery_address: delivery?.delivery_address ?? [selectedCustomer?.address, selectedCustomer?.district].filter(Boolean).join(", "),
-      address_reference: delivery?.address_reference ?? "",
-      delivery_cost: delivery ? numberValue(delivery.delivery_cost).toFixed(2) : "",
-      notes: delivery?.notes ?? "",
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      setDeliveryForm({
+        recipient_name: delivery?.recipient_name ?? selectedCustomer?.full_name ?? "",
+        recipient_phone: delivery?.recipient_phone ?? selectedCustomer?.phone ?? "",
+        delivery_address: delivery?.delivery_address ?? [selectedCustomer?.address, selectedCustomer?.district].filter(Boolean).join(", "),
+        address_reference: delivery?.address_reference ?? "",
+        delivery_cost: delivery ? numberValue(delivery.delivery_cost).toFixed(2) : "",
+        notes: delivery?.notes ?? "",
+      });
+      setDriverReference(delivery?.driver_reference ?? "");
+      setDeliveryEditing(false);
     });
-    setDriverReference(delivery?.driver_reference ?? "");
-    setDeliveryEditing(false);
+    return () => { active = false; };
   }, [selectedSaleId, selectedSale, selectedCustomer, deliveries]);
 
   const stats = useMemo(() => {
@@ -323,13 +323,16 @@ export default function PedidosPage() {
   // Keep the detail panel synchronized with the visible queue. A cancelled or
   // otherwise filtered-out sale must never remain selected in an active view.
   useEffect(() => {
-    if (filteredSales.length === 0) {
-      if (selectedSaleId) setSelectedSaleId("");
-      return;
-    }
-    if (!filteredSales.some((sale) => sale.id === selectedSaleId)) {
-      setSelectedSaleId(filteredSales[0].id);
-    }
+    let active = true;
+    void Promise.resolve().then(() => {
+      if (!active) return;
+      if (filteredSales.length === 0) {
+        if (selectedSaleId) setSelectedSaleId("");
+      } else if (!filteredSales.some((sale) => sale.id === selectedSaleId)) {
+        setSelectedSaleId(filteredSales[0].id);
+      }
+    });
+    return () => { active = false; };
   }, [filteredSales, selectedSaleId]);
 
   async function refreshSelected(saleId: string) {

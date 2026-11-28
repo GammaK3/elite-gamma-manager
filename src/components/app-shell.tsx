@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import AppSidebar from "@/components/app-sidebar";
 import { createClient } from "@/lib/supabase/client";
+import { updateDarkMode, updateSidebarCollapsed, useDarkMode, useSidebarCollapsed } from "@/lib/use-dark-mode";
 
 const PUBLIC_PATHS = ["/login", "/forgot-password", "/set-password"];
 
@@ -24,47 +25,23 @@ const TITLES: Record<string, string> = {
 export default function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname() || "/";
   const router = useRouter();
-  const [darkMode, setDarkMode] = useState(false);
-  const [collapsed, setCollapsed] = useState(false);
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const [preferencesLoaded, setPreferencesLoaded] = useState(false);
+  const darkMode = useDarkMode();
+  const collapsed = useSidebarCollapsed();
+  const [mobileOpenForPath, setMobileOpenForPath] = useState<string | null>(null);
+  const mobileOpen = mobileOpenForPath === pathname;
   const [signingOut, setSigningOut] = useState(false);
 
   const isPublicPage = PUBLIC_PATHS.includes(pathname) || pathname.startsWith("/auth/");
 
-  useEffect(() => {
-    const savedTheme = window.localStorage.getItem("elite-gamma-theme");
-    const savedSidebar = window.localStorage.getItem("elite-gamma-sidebar-collapsed");
-    setDarkMode(savedTheme === "dark");
-    setCollapsed(savedSidebar === "true");
-    setPreferencesLoaded(true);
-  }, []);
-
-  useEffect(() => {
-    if (!preferencesLoaded) return;
-    window.localStorage.setItem("elite-gamma-sidebar-collapsed", String(collapsed));
-  }, [collapsed, preferencesLoaded]);
-
-  useEffect(() => {
-    setMobileOpen(false);
-  }, [pathname]);
-
   function toggleTheme() {
-    setDarkMode((current) => {
-      const next = !current;
-      window.localStorage.setItem("elite-gamma-theme", next ? "dark" : "light");
-      window.dispatchEvent(
-        new CustomEvent("elite-gamma-theme-change", { detail: { darkMode: next } })
-      );
-      return next;
-    });
+    updateDarkMode(!darkMode);
   }
 
   async function handleSignOut() {
     setSigningOut(true);
     const supabase = createClient();
     const { error } = await supabase.auth.signOut();
-    setSigningOut(false);
+      setSigningOut(false);
     if (error) {
       window.alert(`No se pudo cerrar la sesión: ${error.message}`);
       return;
@@ -88,7 +65,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
         darkMode={darkMode}
         collapsed={collapsed}
         mobileOpen={mobileOpen}
-        onCloseMobile={() => setMobileOpen(false)}
+        onCloseMobile={() => setMobileOpenForPath(null)}
       />
 
       <div className={`min-h-screen transition-[padding] duration-200 ${collapsed ? "lg:pl-[76px]" : "lg:pl-[245px]"}`}>
@@ -96,7 +73,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
-              onClick={() => setMobileOpen(true)}
+              onClick={() => setMobileOpenForPath(pathname)}
               aria-label="Abrir menú de navegación"
               aria-controls="elite-gamma-sidebar"
               aria-expanded={mobileOpen}
@@ -106,7 +83,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
             </button>
             <button
               type="button"
-              onClick={() => setCollapsed((value) => !value)}
+              onClick={() => updateSidebarCollapsed(!collapsed)}
               aria-label={collapsed ? "Expandir menú lateral" : "Contraer menú lateral"}
               aria-controls="elite-gamma-sidebar"
               aria-expanded={!collapsed}

@@ -2,12 +2,15 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
+import type { Database } from "@/lib/supabase/database";
+import { useDarkMode } from "@/lib/use-dark-mode";
 
-type CashAccount = {
-  id: string;
-  name: string;
-  is_active: boolean;
+type CashAccountBalance = Database["public"]["Views"]["cash_account_balances"]["Row"] & {
+  balance: number;
 };
+type FifoProductBalance = Database["public"]["Views"]["inventory_fifo_product_balances"]["Row"];
+type FifoSaleCost = Database["public"]["Views"]["inventory_fifo_sale_costs"]["Row"];
+type FifoReturnCost = Database["public"]["Views"]["inventory_fifo_return_cogs"]["Row"];
 
 type CashMovement = {
   id: string;
@@ -28,6 +31,12 @@ type Sale = {
   payment_status: string;
   total_amount: number | string;
   created_at: string;
+};
+
+type PendingSaleBalance = {
+  id: string;
+  total_amount: number | string;
+  confirmed_payments: number;
 };
 
 type Product = {
@@ -69,6 +78,7 @@ type Activity = {
   title: string;
   detail: string;
   amount: number;
+  currencyCode: string | null;
   direction: "in" | "out" | "neutral";
 };
 
@@ -79,6 +89,23 @@ function money(value: number) {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(Number.isFinite(value) ? value : 0);
+}
+
+function moneyInCurrency(value: number, currencyCode: string | null) {
+  const amount = Number.isFinite(value) ? value : 0;
+  if (!currencyCode) {
+    return `${new Intl.NumberFormat("es-PE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount)} · Moneda no definida`;
+  }
+  try {
+    return new Intl.NumberFormat("es-PE", {
+      style: "currency",
+      currency: currencyCode,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(amount);
+  } catch {
+    return `${amount.toFixed(2)} ${currencyCode}`;
+  }
 }
 
 function formatDateTime(value: string) {
@@ -115,36 +142,25 @@ function saleStatusLabel(sale: Sale) {
 }
 
 export default function DashboardPage() {
-  const [darkMode, setDarkMode] = useState(false);
+  const darkMode = useDarkMode();
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [lastUpdated, setLastUpdated] = useState("");
-  const [monthAnchor, setMonthAnchor] = useState<Date | null>(null);
-  const [accounts, setAccounts] = useState<CashAccount[]>([]);
+  const [cashBalances, setCashBalances] = useState<CashAccountBalance[]>([]);
+  const [fifoBalances, setFifoBalances] = useState<FifoProductBalance[]>([]);
+  const [fifoSaleCosts, setFifoSaleCosts] = useState<FifoSaleCost[]>([]);
+  const [fifoReturnCosts, setFifoReturnCosts] = useState<FifoReturnCost[]>([]);
   const [movements, setMovements] = useState<CashMovement[]>([]);
   const [sales, setSales] = useState<Sale[]>([]);
+  const [registeredSalesThisMonth, setRegisteredSalesThisMonth] = useState<Array<{ sale_date: string; total_amount: number | string; status: string }>>([]);
+  const [pendingSaleBalances, setPendingSaleBalances] = useState<PendingSaleBalance[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [stockRows, setStockRows] = useState<StockRow[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [receivables, setReceivables] = useState<Receivable[]>([]);
   const [discrepancies, setDiscrepancies] = useState<InventoryDiscrepancy[]>([]);
   const [customerCount, setCustomerCount] = useState(0);
-
-  useEffect(() => {
-    setMonthAnchor(new Date());
-    setDarkMode(window.localStorage.getItem("elite-gamma-theme") === "dark");
-    const handleTheme = (event: Event) => {
-      const detail = (event as CustomEvent<{ darkMode?: boolean }>).detail;
-      setDarkMode(
-        typeof detail?.darkMode === "boolean"
-          ? detail.darkMode
-          : window.localStorage.getItem("elite-gamma-theme") === "dark"
-      );
-    };
-    window.addEventListener("elite-gamma-theme-change", handleTheme);
-    return () => window.removeEventListener("elite-gamma-theme-change", handleTheme);
-  }, []);
 
   const loadData = useCallback(async (showLoading = true) => {
     if (showLoading) setLoading(true);
@@ -159,8 +175,13 @@ export default function DashboardPage() {
       if (businessError) throw new Error(`Negocio: ${businessError.message}`);
       if (!business) throw new Error("No encontramos ELITE GAMMA asociado a tu usuario.");
 
+      const monthAnchor = new Date();
+      const monthStart = new Date(monthAnchor.getFullYear(), monthAnchor.getMonth(), 1);
+      const nextMonthStart = new Date(monthAnchor.getFullYear(), monthAnchor.getMonth() + 1, 1);
+
       const [
-        accountsResult,
+        cashBalancesResult,
+        fifoBalancesResult,
         movementsResult,
         salesResult,
         productsResult,
@@ -171,8 +192,12 @@ export default function DashboardPage() {
         customersResult,
       ] = await Promise.all([
         supabase
-          .from("cash_accounts")
-          .select("id,name,is_active")
+          .from("cash_account_balances")
+          .select("business_id,cash_account_id,cash_account_name,currency_code,is_active,balance,movement_count")
+          .eq("business_id", business.id),
+        supabase
+          .from("inventory_fifo_product_balances")
+          .select("business_id,product_id,product_name,stock_quantity,layer_quantity,quantity_difference,valued_quantity,inventory_value_pen,pending_quantity,pending_candidate_value_pen,unknown_pending_quantity")
           .eq("business_id", business.id),
         supabase
           .from("cash_movements")
@@ -216,7 +241,8 @@ export default function DashboardPage() {
       ]);
 
       const failures = [
-        ["Cuentas de caja", accountsResult.error],
+        ["Saldos de caja", cashBalancesResult.error],
+        ["Valorización FIFO", fifoBalancesResult.error],
         ["Movimientos de caja", movementsResult.error],
         ["Ventas", salesResult.error],
         ["Productos", productsResult.error],
@@ -229,9 +255,110 @@ export default function DashboardPage() {
       const failed = failures.find(([, queryError]) => queryError);
       if (failed) throw new Error(`${failed[0]}: ${failed[1]?.message}`);
 
-      setAccounts((accountsResult.data ?? []) as CashAccount[]);
+      const pageSize = 500;
+      const registeredSales: Array<{ sale_date: string; total_amount: number | string; status: string }> = [];
+      for (let offset = 0; ; offset += pageSize) {
+        const { data, error: registeredSalesError } = await supabase
+          .from("sales")
+          .select("sale_date,total_amount,status")
+          .eq("business_id", business.id)
+          .gte("sale_date", monthStart.toISOString())
+          .lt("sale_date", nextMonthStart.toISOString())
+          .order("sale_date", { ascending: true })
+          .range(offset, offset + pageSize - 1);
+        if (registeredSalesError) throw new Error(`Ventas registradas: ${registeredSalesError.message}`);
+        const page = data ?? [];
+        registeredSales.push(...page);
+        if (page.length < pageSize) break;
+      }
+
+      const fifoReturnsThisMonth: FifoReturnCost[] = [];
+      for (let offset = 0; ; offset += pageSize) {
+        const { data, error: fifoReturnsError } = await supabase
+          .from("inventory_fifo_return_cogs")
+          .select("business_id,return_movement_id,product_id,return_date,return_reference,sale_item_id,sale_id,returned_quantity,cost_status,cost_confirmed,cogs_reduction_pen")
+          .eq("business_id", business.id)
+          .gte("return_date", monthStart.toISOString())
+          .lt("return_date", nextMonthStart.toISOString())
+          .order("return_date", { ascending: true })
+          .range(offset, offset + pageSize - 1);
+        if (fifoReturnsError) throw new Error(`Ajustes COGS por devoluciones: ${fifoReturnsError.message}`);
+        const page = data ?? [];
+        fifoReturnsThisMonth.push(...page);
+        if (page.length < pageSize) break;
+      }
+
+      const fifoSalesThisMonth: FifoSaleCost[] = [];
+      for (let offset = 0; ; offset += pageSize) {
+        const { data, error: fifoSalesError } = await supabase
+          .from("inventory_fifo_sale_costs")
+          .select("business_id,sale_id,sale_status,payment_status,sale_date,payment_confirmed_at,sale_total_pen,sale_item_count,sold_quantity,allocated_quantity,pending_cost_quantity,all_costs_confirmed,cogs_pen,gross_profit_pen,gross_margin_percent")
+          .eq("business_id", business.id)
+          .eq("payment_status", "confirmed")
+          .gte("payment_confirmed_at", monthStart.toISOString())
+          .lt("payment_confirmed_at", nextMonthStart.toISOString())
+          .order("payment_confirmed_at", { ascending: true })
+          .range(offset, offset + pageSize - 1);
+        if (fifoSalesError) throw new Error(`Costos de ventas FIFO: ${fifoSalesError.message}`);
+        const page = data ?? [];
+        fifoSalesThisMonth.push(...page);
+        if (page.length < pageSize) break;
+      }
+
+      const pendingSales: Array<{ id: string; total_amount: number | string }> = [];
+      for (let offset = 0; ; offset += pageSize) {
+        const { data, error: pendingSalesError } = await supabase
+          .from("sales")
+          .select("id,total_amount")
+          .eq("business_id", business.id)
+          .eq("status", "pending_payment")
+          .order("sale_date", { ascending: false })
+          .range(offset, offset + pageSize - 1);
+        if (pendingSalesError) throw new Error(`Saldos pendientes: ${pendingSalesError.message}`);
+        const page = data ?? [];
+        pendingSales.push(...page);
+        if (page.length < pageSize) break;
+      }
+
+      const confirmedPaymentsBySale = new Map<string, number>();
+      const saleIdBatchSize = 100;
+      for (let batchStart = 0; batchStart < pendingSales.length; batchStart += saleIdBatchSize) {
+        const saleIds = pendingSales.slice(batchStart, batchStart + saleIdBatchSize).map((sale) => sale.id);
+        for (let offset = 0; ; offset += pageSize) {
+          const { data, error: paymentsError } = await supabase
+            .from("payments")
+            .select("sale_id,amount")
+            .eq("business_id", business.id)
+            .eq("payment_status", "confirmed")
+            .in("sale_id", saleIds)
+            .order("created_at", { ascending: true })
+            .range(offset, offset + pageSize - 1);
+          if (paymentsError) throw new Error(`Pagos confirmados: ${paymentsError.message}`);
+          const page = data ?? [];
+          for (const payment of page) {
+            confirmedPaymentsBySale.set(
+              payment.sale_id,
+              (confirmedPaymentsBySale.get(payment.sale_id) ?? 0) + Number(payment.amount)
+            );
+          }
+          if (page.length < pageSize) break;
+        }
+      }
+
+      setCashBalances((cashBalancesResult.data ?? []).map((balance) => ({
+        ...balance,
+        balance: Number(balance.balance ?? 0),
+      })));
+      setFifoBalances((fifoBalancesResult.data ?? []) as FifoProductBalance[]);
+      setFifoSaleCosts(fifoSalesThisMonth);
+      setFifoReturnCosts(fifoReturnsThisMonth);
       setMovements((movementsResult.data ?? []) as CashMovement[]);
       setSales((salesResult.data ?? []) as Sale[]);
+      setRegisteredSalesThisMonth(registeredSales);
+      setPendingSaleBalances(pendingSales.map((sale) => ({
+        ...sale,
+        confirmed_payments: confirmedPaymentsBySale.get(sale.id) ?? 0,
+      })));
       setProducts((productsResult.data ?? []) as Product[]);
       setStockRows((stockResult.data ?? []) as StockRow[]);
       setExpenses((expensesResult.data ?? []) as Expense[]);
@@ -248,8 +375,24 @@ export default function DashboardPage() {
   }, []);
 
   useEffect(() => {
-    void loadData(true);
+    void Promise.resolve().then(() => loadData(true));
   }, [loadData]);
+
+  const activeCashBalances = useMemo(
+    () => cashBalances.filter((account) => account.is_active === true),
+    [cashBalances]
+  );
+  const cashBalancesByCurrency = useMemo(() => {
+    const totals = new Map<string | null, number>();
+    for (const account of activeCashBalances) {
+      totals.set(account.currency_code, (totals.get(account.currency_code) ?? 0) + account.balance);
+    }
+    return Array.from(totals, ([currencyCode, balance]) => ({ currencyCode, balance }));
+  }, [activeCashBalances]);
+  const cashBalanceByAccountId = useMemo(
+    () => new Map(cashBalances.map((balance) => [balance.cash_account_id, balance])),
+    [cashBalances]
+  );
 
   const stockMap = useMemo(
     () => new Map(stockRows.map((row) => [row.product_id, Number(row.stock_quantity ?? 0)])),
@@ -257,24 +400,29 @@ export default function DashboardPage() {
   );
 
   const metrics = useMemo(() => {
-    const activeAccountIds = new Set(accounts.filter((account) => account.is_active).map((account) => account.id));
-    const cash = movements
-      .filter((movement) => activeAccountIds.has(movement.cash_account_id))
-      .reduce((total, movement) => total + (movement.direction === "in" ? 1 : -1) * Number(movement.amount ?? 0), 0);
-
-    const monthStart = monthAnchor
-      ? new Date(monthAnchor.getFullYear(), monthAnchor.getMonth(), 1).getTime()
-      : Number.POSITIVE_INFINITY;
-    const nextMonthStart = monthAnchor
-      ? new Date(monthAnchor.getFullYear(), monthAnchor.getMonth() + 1, 1).getTime()
-      : Number.POSITIVE_INFINITY;
-    const paidThisMonth = monthAnchor ? sales.filter((sale) => {
-      const timestamp = new Date(sale.sale_date).getTime();
-      return sale.payment_status === "confirmed" && timestamp >= monthStart && timestamp < nextMonthStart;
-    }) : [];
-    const pendingSales = sales.filter(
-      (sale) => sale.status === "pending_payment" && sale.payment_status === "pending"
-    );
+    const registeredSales = registeredSalesThisMonth.filter((sale) => !["draft", "cancelled"].includes(sale.status));
+    const pendingBalances = pendingSaleBalances.map((sale) => Math.max(
+      0,
+      Number(sale.total_amount ?? 0) - sale.confirmed_payments
+    ));
+    const pendingValuationUnits = fifoBalances.reduce((sum, balance) => sum + Number(balance.pending_quantity ?? 0), 0);
+    const pendingValuationUnknownUnits = fifoBalances.reduce((sum, balance) => sum + Number(balance.unknown_pending_quantity ?? 0), 0);
+    const hasPendingCandidateValue = fifoBalances.some((balance) => balance.pending_candidate_value_pen !== null);
+    const pendingValuationCandidate = fifoBalances.reduce((sum, balance) => sum + (balance.pending_candidate_value_pen === null ? 0 : Number(balance.pending_candidate_value_pen)), 0);
+    const saleCostsComplete = fifoSaleCosts.every((sale) => sale.all_costs_confirmed && sale.cogs_pen !== null);
+    const returnCostsComplete = fifoReturnCosts.every((item) => item.cost_confirmed && item.cogs_reduction_pen !== null && item.sale_id !== null);
+    const hasFifoCostData = fifoSaleCosts.length > 0 || fifoReturnCosts.length > 0;
+    const fifoCostsComplete = hasFifoCostData && saleCostsComplete && returnCostsComplete;
+    const returnCostReduction = fifoReturnCosts
+      .filter((item) => item.cost_confirmed && item.cogs_reduction_pen !== null)
+      .reduce((sum, item) => sum + Number(item.cogs_reduction_pen), 0);
+    const fifoCogs = fifoCostsComplete
+      ? fifoSaleCosts.reduce((sum, sale) => sum + Number(sale.cogs_pen ?? 0), 0) - returnCostReduction
+      : null;
+    const fifoGrossProfit = fifoCostsComplete && fifoReturnCosts.length === 0 && fifoSaleCosts.length > 0
+      ? fifoSaleCosts.reduce((sum, sale) => sum + Number(sale.gross_profit_pen ?? 0), 0)
+      : null;
+    const paidSalesTotal = fifoSaleCosts.reduce((sum, sale) => sum + Number(sale.sale_total_pen ?? 0), 0);
     const stockTotal = products.reduce((total, product) => total + (stockMap.get(product.id) ?? 0), 0);
     const zeroStock = products.filter((product) => (stockMap.get(product.id) ?? 0) <= 0);
     const lowStock = products
@@ -288,11 +436,25 @@ export default function DashboardPage() {
     const pendingDiscrepancies = discrepancies.filter((item) => item.status === "pending_identification");
 
     return {
-      cash,
-      monthlySales: paidThisMonth.reduce((total, sale) => total + Number(sale.total_amount ?? 0), 0),
-      paidSaleCount: paidThisMonth.length,
-      pendingSalesAmount: pendingSales.reduce((total, sale) => total + Number(sale.total_amount ?? 0), 0),
-      pendingSaleCount: pendingSales.length,
+      registeredSalesAmount: registeredSales.reduce((total, sale) => total + Number(sale.total_amount ?? 0), 0),
+      registeredSaleCount: registeredSales.length,
+      pendingSalesAmount: pendingBalances.reduce((total, balance) => total + balance, 0),
+      pendingSaleCount: pendingBalances.length,
+      fifoInventoryValue: fifoBalances.reduce((sum, balance) => sum + Number(balance.inventory_value_pen ?? 0), 0),
+      pendingValuationUnits,
+      pendingValuationUnknownUnits,
+      pendingValuationCandidate,
+      hasPendingCandidateValue,
+      fifoCogs,
+      hasFifoCostData,
+      returnCostReduction,
+      returnCount: fifoReturnCosts.length,
+      returnUnits: fifoReturnCosts.reduce((sum, item) => sum + Number(item.returned_quantity), 0),
+      pendingReturnCount: fifoReturnCosts.filter((item) => !item.cost_confirmed || item.sale_id === null).length,
+      fifoGrossProfit,
+      fifoGrossMargin: fifoGrossProfit === null || paidSalesTotal <= 0 ? null : (fifoGrossProfit / paidSalesTotal) * 100,
+      incompleteCostSaleCount: fifoSaleCosts.filter((sale) => !sale.all_costs_confirmed).length,
+      pendingCostSalesUnits: fifoSaleCosts.reduce((sum, sale) => sum + Number(sale.pending_cost_quantity ?? 0), 0),
       stockTotal,
       productsWithStock: products.filter((product) => (stockMap.get(product.id) ?? 0) > 0).length,
       activeProducts: products.length,
@@ -304,7 +466,7 @@ export default function DashboardPage() {
       unverifiedCount: unverifiedAmounts.length,
       pendingDiscrepancyCount: pendingDiscrepancies.length,
     };
-  }, [accounts, movements, sales, products, stockMap, expenses, receivables, discrepancies, monthAnchor]);
+  }, [registeredSalesThisMonth, pendingSaleBalances, fifoBalances, fifoSaleCosts, fifoReturnCosts, products, stockMap, expenses, receivables, discrepancies]);
 
   const activity = useMemo<Activity[]>(() => {
     const cashEvents: Activity[] = movements.slice(0, 8).map((movement) => ({
@@ -313,6 +475,7 @@ export default function DashboardPage() {
       title: movementTitle(movement.movement_type),
       detail: movement.notes?.trim() || movement.payment_method?.replaceAll("_", " ") || "Movimiento confirmado",
       amount: Number(movement.amount ?? 0),
+      currencyCode: cashBalanceByAccountId.get(movement.cash_account_id)?.currency_code ?? null,
       direction: movement.direction,
     }));
     const saleEvents: Activity[] = sales
@@ -324,12 +487,13 @@ export default function DashboardPage() {
         title: sale.sale_number ? `Venta ${sale.sale_number}` : "Venta registrada",
         detail: saleStatusLabel(sale),
         amount: Number(sale.total_amount ?? 0),
+        currencyCode: "PEN",
         direction: sale.payment_status === "confirmed" ? "in" : "neutral",
       }));
     return [...cashEvents, ...saleEvents]
       .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
       .slice(0, 7);
-  }, [movements, sales]);
+  }, [movements, sales, cashBalanceByAccountId]);
 
   const isDark = darkMode;
   const page = isDark ? "bg-[#0D1118] text-[#E7EAF0]" : "bg-[#F6F7F9] text-[#20232B]";
@@ -338,9 +502,9 @@ export default function DashboardPage() {
   const inset = isDark ? "bg-[#111824]" : "bg-[#F7F8FA]";
 
   const metricCards = [
-    { label: "Caja disponible", value: money(metrics.cash), detail: "Cuentas activas · movimientos confirmados", icon: "▱", href: "/finanzas", tone: "orange" },
-    { label: "Ventas con pago confirmado", value: money(metrics.monthlySales), detail: `${metrics.paidSaleCount} ventas este mes`, icon: "↗", href: "/ventas", tone: "green" },
-    { label: "Ventas pendientes de pago", value: money(metrics.pendingSalesAmount), detail: `${metrics.pendingSaleCount} operaciones pendientes`, icon: "◷", href: "/ventas", tone: "blue" },
+    { label: "Caja disponible por moneda", value: cashBalancesByCurrency.map(({ currencyCode, balance }) => moneyInCurrency(balance, currencyCode)).join(" · ") || "Sin cuentas activas", detail: "Saldos de cuentas activas, sin conversión", icon: "▱", href: "/finanzas", tone: "orange" },
+    { label: "Ventas registradas este mes", value: money(metrics.registeredSalesAmount), detail: `${metrics.registeredSaleCount} ventas · según fecha de venta`, icon: "↗", href: "/ventas", tone: "green" },
+    { label: "Saldo pendiente de cobro", value: money(metrics.pendingSalesAmount), detail: `${metrics.pendingSaleCount} ventas pendientes · descontando pagos confirmados`, icon: "◷", href: "/ventas", tone: "blue" },
     { label: "Unidades en inventario", value: String(metrics.stockTotal), detail: `${metrics.productsWithStock} de ${metrics.activeProducts} variantes con stock`, icon: "◇", href: "/inventario", tone: "purple" },
   ];
 
@@ -381,10 +545,72 @@ export default function DashboardPage() {
                 <p className={`text-xs font-semibold ${muted}`}>{metric.label}</p>
                 <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#FFF1E2] text-lg font-bold text-[#D98B3C]">{metric.icon}</span>
               </div>
-              <p className="mt-5 text-[25px] font-bold tracking-tight tabular-nums">{loading ? "—" : metric.value}</p>
+              <p className={`mt-5 font-bold tracking-tight tabular-nums ${metric.label === "Caja disponible por moneda" ? "break-words text-base" : "text-[25px]"}`}>{loading ? "—" : metric.value}</p>
               <p className={`mt-1 text-[11px] ${muted}`}>{loading ? "Cargando datos…" : metric.detail}</p>
             </a>
           ))}
+        </section>
+
+        <section className={`mt-5 rounded-xl border p-5 ${panel}`}>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold">Valorización FIFO</h3>
+              <p className={`mt-1 text-xs ${muted}`}>Inventario pendiente por capas restantes y costos de ventas por fecha de pago completo.</p>
+            </div>
+            <a href="/reportes" className="text-xs font-bold text-[#D98B3C] hover:underline">Ver Reportes →</a>
+          </div>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+            <div className={`rounded-lg p-4 ${inset}`}>
+              <p className={`text-[11px] ${muted}`}>Inventario con costo respaldado</p>
+              <p className="mt-2 text-lg font-bold tabular-nums">{loading ? "—" : money(metrics.fifoInventoryValue)}</p>
+              <p className={`mt-1 text-[10px] ${muted}`}>{metrics.pendingValuationUnits} unidades pendientes de costo</p>
+            </div>
+            <div className={`rounded-lg p-4 ${inset}`}>
+              <p className={`text-[11px] ${muted}`}>COGS FIFO neto · mes</p>
+              <p className="mt-2 text-lg font-bold tabular-nums">{loading ? "—" : !metrics.hasFifoCostData ? money(0) : metrics.fifoCogs === null ? "Incompleto" : money(metrics.fifoCogs)}</p>
+              <p className={`mt-1 text-[10px] ${muted}`}>{metrics.incompleteCostSaleCount} ventas y {metrics.pendingReturnCount} devoluciones con costo/origen pendiente</p>
+            </div>
+            <div className={`rounded-lg p-4 ${inset}`}>
+              <p className={`text-[11px] ${muted}`}>Ajustes COGS por devoluciones · mes</p>
+              <p className="mt-2 text-lg font-bold tabular-nums">{loading ? "—" : money(metrics.returnCostReduction)}</p>
+              <p className={`mt-1 text-[10px] ${muted}`}>{metrics.returnCount} devoluciones · {metrics.returnUnits} unidades · ajuste por fecha de devolución</p>
+            </div>
+            <div className={`rounded-lg p-4 ${inset}`}>
+              <p className={`text-[11px] ${muted}`}>Utilidad bruta FIFO · mes</p>
+              <p className="mt-2 text-lg font-bold tabular-nums">{loading ? "—" : fifoSaleCosts.length === 0 ? "—" : metrics.fifoGrossProfit === null ? "Incompleta" : money(metrics.fifoGrossProfit)}</p>
+              <p className={`mt-1 text-[10px] ${muted}`}>{metrics.returnCount > 0 ? "No calculada: no se registran ingresos o reembolsos de ventas devueltas." : metrics.fifoGrossMargin === null ? "Se muestra cuando todos los costos están confirmados" : `Margen sobre ventas pagadas: ${metrics.fifoGrossMargin.toFixed(1)}%`}</p>
+            </div>
+            <div className={`rounded-lg p-4 ${inset}`}>
+              <p className={`text-[11px] ${muted}`}>Costos pendientes consumidos</p>
+              <p className="mt-2 text-lg font-bold tabular-nums">{loading ? "—" : metrics.pendingCostSalesUnits} unidades</p>
+              <p className={`mt-1 text-[10px] ${muted}`}>{metrics.pendingValuationUnknownUnits > 0 ? `${metrics.pendingValuationUnknownUnits} unidades en inventario sin costo.` : metrics.hasPendingCandidateValue ? `Valor provisional en inventario: ${money(metrics.pendingValuationCandidate)}.` : "Sin valor provisional conocido para capas pendientes."}</p>
+            </div>
+          </div>
+        </section>
+
+        <section className={`mt-6 rounded-xl border p-5 ${panel}`}>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold">Saldos de caja por cuenta</h3>
+              <p className={`mt-1 text-xs ${muted}`}>Cuentas activas · cada saldo se muestra en su moneda original.</p>
+            </div>
+            <a href="/finanzas" className="text-xs font-bold text-[#D98B3C] hover:underline">Ver Finanzas →</a>
+          </div>
+          {loading ? <p className={`mt-4 text-xs ${muted}`}>Cargando saldos…</p> : activeCashBalances.length === 0 ? (
+            <p className={`mt-4 text-xs ${muted}`}>No hay cuentas activas.</p>
+          ) : (
+            <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              {activeCashBalances.map((account, index) => (
+                <div key={account.cash_account_id ?? `${account.cash_account_name ?? "cuenta"}-${index}`} className={`flex items-center justify-between gap-3 rounded-lg p-3 ${inset}`}>
+                  <div className="min-w-0">
+                    <p className={`truncate text-xs font-semibold ${muted}`}>{account.cash_account_name ?? "Cuenta"}</p>
+                    <p className={`mt-1 text-[10px] ${muted}`}>{account.currency_code ?? "Moneda no definida"}</p>
+                  </div>
+                  <p className="shrink-0 text-sm font-bold tabular-nums">{moneyInCurrency(account.balance, account.currency_code)}</p>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         <section className="mt-6 grid gap-5 xl:grid-cols-[1.3fr_1fr]">
@@ -392,17 +618,17 @@ export default function DashboardPage() {
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold">Operación comercial</h3>
-                <p className={`mt-1 text-xs ${muted}`}>Ventas cuyo pago fue confirmado y operaciones por cobrar.</p>
+                <p className={`mt-1 text-xs ${muted}`}>Ventas registradas por fecha de venta y saldo todavía por cobrar.</p>
               </div>
               <a href="/ventas" className="text-xs font-bold text-[#D98B3C] hover:underline">Ir a ventas →</a>
             </div>
             <div className="mt-5 grid gap-3 sm:grid-cols-3">
               <div className={`rounded-lg p-4 ${inset}`}>
-                <p className={`text-[11px] ${muted}`}>Ventas confirmadas este mes</p>
-                <p className="mt-2 text-xl font-bold tabular-nums">{loading ? "—" : metrics.paidSaleCount}</p>
+                <p className={`text-[11px] ${muted}`}>Ventas registradas este mes</p>
+                <p className="mt-2 text-xl font-bold tabular-nums">{loading ? "—" : metrics.registeredSaleCount}</p>
               </div>
               <div className={`rounded-lg p-4 ${inset}`}>
-                <p className={`text-[11px] ${muted}`}>Pendientes de pago</p>
+                <p className={`text-[11px] ${muted}`}>Ventas con saldo pendiente</p>
                 <p className="mt-2 text-xl font-bold tabular-nums">{loading ? "—" : metrics.pendingSaleCount}</p>
               </div>
               <div className={`rounded-lg p-4 ${inset}`}>
@@ -410,10 +636,10 @@ export default function DashboardPage() {
                 <p className="mt-2 text-xl font-bold tabular-nums">{loading ? "—" : customerCount}</p>
               </div>
             </div>
-            {!loading && metrics.paidSaleCount === 0 && metrics.pendingSaleCount === 0 && (
+            {!loading && metrics.registeredSaleCount === 0 && metrics.pendingSaleCount === 0 && (
               <div className={`mt-4 rounded-lg border border-dashed p-5 text-center ${isDark ? "border-[#354153]" : "border-[#E4E7EC]"}`}>
-                <p className="text-sm font-semibold">Todavía no hay ventas en curso</p>
-                <p className={`mt-1 text-xs ${muted}`}>Cuando registres operaciones reales, sus pagos confirmados y pendientes aparecerán aquí.</p>
+                <p className="text-sm font-semibold">Todavía no hay ventas registradas</p>
+                <p className={`mt-1 text-xs ${muted}`}>Los saldos por cobrar se calculan restando únicamente pagos confirmados.</p>
               </div>
             )}
           </div>
@@ -514,7 +740,7 @@ export default function DashboardPage() {
                       <p className={`mt-1 truncate text-[10px] ${muted}`}>{formatDateTime(item.date)} · {item.detail}</p>
                     </div>
                     <p className={`shrink-0 text-xs font-bold tabular-nums ${item.direction === "in" ? "text-emerald-500" : item.direction === "out" ? "text-red-400" : muted}`}>
-                      {item.direction === "in" ? "+" : item.direction === "out" ? "−" : ""}{money(item.amount)}
+                      {item.direction === "in" ? "+" : item.direction === "out" ? "−" : ""}{moneyInCurrency(item.amount, item.currencyCode)}
                     </p>
                   </div>
                 ))}

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { useDarkMode } from "@/lib/use-dark-mode";
 
 type Business = {
   id: string;
@@ -76,7 +77,7 @@ function InfoRow({ label, value }: { label: string; value: string }) {
 }
 
 export default function ConfiguracionPage() {
-  const [darkMode, setDarkMode] = useState(false);
+  const darkMode = useDarkMode();
   const [business, setBusiness] = useState<Business | null>(null);
   const [settings, setSettings] = useState<BusinessSettings>(null);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
@@ -84,20 +85,6 @@ export default function ConfiguracionPage() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
-
-  useEffect(() => {
-    setDarkMode(window.localStorage.getItem("elite-gamma-theme") === "dark");
-    const handleTheme = (event: Event) => {
-      const detail = (event as CustomEvent<{ darkMode?: boolean }>).detail;
-      setDarkMode(
-        typeof detail?.darkMode === "boolean"
-          ? detail.darkMode
-          : window.localStorage.getItem("elite-gamma-theme") === "dark"
-      );
-    };
-    window.addEventListener("elite-gamma-theme-change", handleTheme);
-    return () => window.removeEventListener("elite-gamma-theme-change", handleTheme);
-  }, []);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -150,7 +137,7 @@ export default function ConfiguracionPage() {
   }, []);
 
   useEffect(() => {
-    void loadData();
+    void Promise.resolve().then(() => loadData());
   }, [loadData]);
 
   function updateField<K extends keyof FormState>(key: K, value: FormState[K]) {

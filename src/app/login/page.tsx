@@ -3,6 +3,7 @@
 
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
 
 export default function LoginPage() {
@@ -117,6 +118,12 @@ export default function LoginPage() {
               {loading ? "Verificando acceso..." : "Iniciar sesión"}
             </button>
           </form>
+
+          <div className="mt-4 text-right">
+            <Link href="/forgot-password" className="text-xs font-medium text-[#E99A44] hover:underline">
+              ¿Olvidaste tu contraseña?
+            </Link>
+          </div>
 
           <div className="mt-7 border-t border-[#303A49] pt-6 text-center">
             <p className="text-[11px] text-[#8490A2]">

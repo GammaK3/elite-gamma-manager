@@ -1,0 +1,1 @@
+SELECT pg_get_viewdef('public.product_stock'::regclass, true) AS view_definition;

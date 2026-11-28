@@ -2,6 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
+import type { Database } from "@/lib/supabase/database";
+import { useDarkMode } from "@/lib/use-dark-mode";
+
+type FifoProductBalance = Database["public"]["Views"]["inventory_fifo_product_balances"]["Row"];
+type FifoSaleCost = Database["public"]["Views"]["inventory_fifo_sale_costs"]["Row"];
+type FifoReturnCost = Database["public"]["Views"]["inventory_fifo_return_cogs"]["Row"];
 
 type Period = "7d" | "30d" | "90d" | "year";
 
@@ -35,7 +41,7 @@ type SaleItem = {
   sku_snapshot: string | null;
   quantity: number | string;
   unit_price: number | string;
-  unit_cost_snapshot: number | string;
+  unit_cost_snapshot: number | string | null;
   discount_amount: number | string;
   cost_status_snapshot: string | null;
 };
@@ -141,7 +147,7 @@ function categoryLabel(category: string) {
 
 export default function ReportesPage() {
   const [period, setPeriod] = useState<Period>("30d");
-  const [darkMode, setDarkMode] = useState(false);
+  const darkMode = useDarkMode();
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
@@ -151,20 +157,9 @@ export default function ReportesPage() {
   const [payments, setPayments] = useState<Payment[]>([]);
   const [items, setItems] = useState<SaleItem[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
-
-  useEffect(() => {
-    setDarkMode(window.localStorage.getItem("elite-gamma-theme") === "dark");
-    const handleTheme = (event: Event) => {
-      const detail = (event as CustomEvent<{ darkMode?: boolean }>).detail;
-      setDarkMode(
-        typeof detail?.darkMode === "boolean"
-          ? detail.darkMode
-          : window.localStorage.getItem("elite-gamma-theme") === "dark"
-      );
-    };
-    window.addEventListener("elite-gamma-theme-change", handleTheme);
-    return () => window.removeEventListener("elite-gamma-theme-change", handleTheme);
-  }, []);
+  const [fifoBalances, setFifoBalances] = useState<FifoProductBalance[]>([]);
+  const [fifoSaleCosts, setFifoSaleCosts] = useState<FifoSaleCost[]>([]);
+  const [fifoReturnCosts, setFifoReturnCosts] = useState<FifoReturnCost[]>([]);
 
   const loadData = useCallback(async (showLoading = true) => {
     if (showLoading) setLoading(true);
@@ -182,7 +177,7 @@ export default function ReportesPage() {
       if (businessError) throw new Error(`Negocio: ${businessError.message}`);
       if (!business) throw new Error("No encontramos ELITE GAMMA asociado a tu usuario.");
 
-      const [salesResult, paymentsResult, expensesResult] = await Promise.all([
+      const [salesResult, paymentsResult, expensesResult, fifoBalancesResult] = await Promise.all([
         supabase
           .from("sales")
           .select("id,sale_number,sale_date,payment_confirmed_at,channel,status,payment_status,total_amount,discount_amount")
@@ -201,12 +196,17 @@ export default function ReportesPage() {
           .eq("business_id", business.id)
           .order("expense_date", { ascending: false })
           .limit(2000),
+        supabase
+          .from("inventory_fifo_product_balances")
+          .select("business_id,product_id,product_name,stock_quantity,layer_quantity,quantity_difference,valued_quantity,inventory_value_pen,pending_quantity,pending_candidate_value_pen,unknown_pending_quantity")
+          .eq("business_id", business.id),
       ]);
 
       const failed = [
         ["Ventas", salesResult.error],
         ["Pagos", paymentsResult.error],
         ["Gastos", expensesResult.error],
+        ["Valorización FIFO", fifoBalancesResult.error],
       ] as const;
       const firstFailure = failed.find(([, queryError]) => queryError);
       if (firstFailure) throw new Error(`${firstFailure[0]}: ${firstFailure[1]?.message}`);
@@ -214,6 +214,37 @@ export default function ReportesPage() {
       const loadedSales = (salesResult.data ?? []) as Sale[];
       const range = getRange(period);
       setDateWindow({ startMs: range.start.getTime(), endMs: range.end.getTime() });
+
+      const fifoSales: FifoSaleCost[] = [];
+      for (let offset = 0; ; offset += 500) {
+        const { data, error: fifoSalesError } = await supabase
+          .from("inventory_fifo_sale_costs")
+          .select("business_id,sale_id,sale_status,payment_status,sale_date,payment_confirmed_at,sale_total_pen,sale_item_count,sold_quantity,allocated_quantity,pending_cost_quantity,all_costs_confirmed,cogs_pen,gross_profit_pen,gross_margin_percent")
+          .eq("business_id", business.id)
+          .eq("payment_status", "confirmed")
+          .gte("payment_confirmed_at", range.start.toISOString())
+          .lt("payment_confirmed_at", range.end.toISOString())
+          .order("payment_confirmed_at", { ascending: true })
+          .range(offset, offset + 499);
+        if (fifoSalesError) throw new Error(`Costos de ventas FIFO: ${fifoSalesError.message}`);
+        const page = data ?? [];
+        fifoSales.push(...page);
+        if (page.length < 500) break;
+      }
+      const fifoReturns: FifoReturnCost[] = [];
+      for (let offset = 0; ; offset += 500) {
+        const { data, error: fifoReturnsError } = await supabase
+          .from("inventory_fifo_return_cogs")
+          .select("business_id,return_movement_id,product_id,return_date,return_reference,sale_item_id,sale_id,returned_quantity,cost_status,cost_confirmed,cogs_reduction_pen")
+          .eq("business_id", business.id)
+          .gte("return_date", range.start.toISOString())
+          .lt("return_date", range.end.toISOString())
+          .order("return_date", { ascending: true })
+          .range(offset, offset + 499);
+        if (fifoReturnsError) throw new Error(`Ajustes de devoluciones FIFO: ${fifoReturnsError.message}`);
+        fifoReturns.push(...(data ?? []));
+        if (!data || data.length < 500) break;
+      }
       const paidSaleIds = loadedSales
         .filter((sale) => sale.payment_status === "confirmed" && inRange(sale.payment_confirmed_at, range.start, range.end))
         .map((sale) => sale.id);
@@ -234,6 +265,9 @@ export default function ReportesPage() {
       setPayments((paymentsResult.data ?? []) as Payment[]);
       setExpenses((expensesResult.data ?? []) as Expense[]);
       setItems(loadedItems);
+      setFifoBalances((fifoBalancesResult.data ?? []) as FifoProductBalance[]);
+      setFifoSaleCosts(fifoSales);
+      setFifoReturnCosts(fifoReturns);
       setLastUpdated(new Date().toISOString());
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : "No se pudieron cargar los reportes.");
@@ -244,7 +278,7 @@ export default function ReportesPage() {
   }, [period]);
 
   useEffect(() => {
-    void loadData(true);
+    void Promise.resolve().then(() => loadData(true));
   }, [loadData]);
 
   const report = useMemo(() => {
@@ -271,6 +305,30 @@ export default function ReportesPage() {
     const pendingBalance = pendingSales
       .filter((sale) => sale.status === "pending_payment")
       .reduce((sum, sale) => sum + Math.max(0, number(sale.total_amount) - (confirmedBySale.get(sale.id) ?? 0)), 0);
+
+    const periodFifoSales = fifoSaleCosts.filter((sale) => isInSelectedRange(sale.payment_confirmed_at));
+    const periodFifoReturns = fifoReturnCosts.filter((item) => isInSelectedRange(item.return_date));
+    const saleCostsComplete = periodFifoSales.every((sale) => sale.all_costs_confirmed && sale.cogs_pen !== null);
+    const returnCostsComplete = periodFifoReturns.every((item) => item.cost_confirmed && item.cogs_reduction_pen !== null && item.sale_id !== null);
+    const hasFifoCostData = periodFifoSales.length > 0 || periodFifoReturns.length > 0;
+    const fifoCostsComplete = hasFifoCostData && saleCostsComplete && returnCostsComplete;
+    const confirmedReturnReduction = periodFifoReturns
+      .filter((item) => item.cost_confirmed && item.cogs_reduction_pen !== null)
+      .reduce((sum, item) => sum + number(item.cogs_reduction_pen), 0);
+    const fifoCogs = fifoCostsComplete
+      ? periodFifoSales.reduce((sum, sale) => sum + number(sale.cogs_pen), 0) - confirmedReturnReduction
+      : null;
+    const fifoSalesRevenue = periodFifoSales.reduce((sum, sale) => sum + number(sale.sale_total_pen), 0);
+    const fifoGrossProfit = fifoCostsComplete && periodFifoReturns.length === 0 && periodFifoSales.length > 0
+      ? periodFifoSales.reduce((sum, sale) => sum + number(sale.gross_profit_pen), 0)
+      : null;
+    const pendingCostSalesCount = periodFifoSales.filter((sale) => !sale.all_costs_confirmed).length;
+    const pendingCostSalesUnits = periodFifoSales.reduce((sum, sale) => sum + Number(sale.pending_cost_quantity ?? 0), 0);
+    const pendingInventoryUnits = fifoBalances.reduce((sum, balance) => sum + Number(balance.pending_quantity ?? 0), 0);
+    const unknownInventoryCostUnits = fifoBalances.reduce((sum, balance) => sum + Number(balance.unknown_pending_quantity ?? 0), 0);
+    const inventoryValue = fifoBalances.reduce((sum, balance) => sum + Number(balance.inventory_value_pen ?? 0), 0);
+    const hasPendingCandidateValue = fifoBalances.some((balance) => balance.pending_candidate_value_pen !== null);
+    const pendingInventoryCandidateValue = fifoBalances.reduce((sum, balance) => sum + (balance.pending_candidate_value_pen === null ? 0 : Number(balance.pending_candidate_value_pen)), 0);
 
     const paidExpenses = expenses.filter(
       (expense) => expense.record_status === "recorded" && expense.payment_status === "confirmed" && isInSelectedRange(expense.paid_at)
@@ -326,10 +384,28 @@ export default function ReportesPage() {
 
     return {
       collected,
+      confirmedPaymentCount: paidPayments.length,
       paidSalesTotal,
       paidSalesCount: paidSales.length,
       pendingBalance,
       pendingSalesCount: pendingSales.filter((sale) => sale.status === "pending_payment").length,
+      fifoCogs,
+      fifoCostsComplete,
+      fifoReturnCount: periodFifoReturns.length,
+      fifoReturnUnits: periodFifoReturns.reduce((sum, item) => sum + Number(item.returned_quantity), 0),
+      fifoReturnReduction: confirmedReturnReduction,
+      pendingFifoReturns: periodFifoReturns.filter((item) => !item.cost_confirmed || item.sale_id === null).length,
+      hasFifoCostData,
+      fifoSalesCount: periodFifoSales.length,
+      fifoGrossProfit,
+      fifoGrossMargin: fifoGrossProfit === null || fifoSalesRevenue <= 0 ? null : (fifoGrossProfit / fifoSalesRevenue) * 100,
+      pendingCostSalesCount,
+      pendingCostSalesUnits,
+      inventoryValue,
+      pendingInventoryUnits,
+      unknownInventoryCostUnits,
+      hasPendingCandidateValue,
+      pendingInventoryCandidateValue,
       paidExpenseTotal,
       paidExpenseCount: paidExpenses.length,
       operatingDifference: collected - paidExpenseTotal,
@@ -338,14 +414,13 @@ export default function ReportesPage() {
       expenseCategories,
       dailySales,
     };
-  }, [dateWindow, sales, payments, items, expenses]);
+  }, [dateWindow, sales, payments, items, expenses, fifoBalances, fifoSaleCosts, fifoReturnCosts]);
 
   const card = darkMode
     ? "border-[#293241] bg-[#171D28] text-[#E7EAF0]"
     : "border-[#E5E7EB] bg-white text-[#20232B]";
   const muted = darkMode ? "text-[#A0ABBC]" : "text-[#667085]";
   const inset = darkMode ? "bg-[#111722]" : "bg-[#F7F8FA]";
-  const accentText = darkMode ? "text-[#F4A340]" : "text-[#C87916]";
   const formatUpdated = lastUpdated
     ? new Intl.DateTimeFormat("es-PE", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }).format(new Date(lastUpdated))
     : "—";
@@ -402,7 +477,7 @@ export default function ReportesPage() {
         <section className={`rounded-2xl border p-5 ${card}`}>
           <p className={`text-xs ${muted}`}>Cobros de ventas confirmados</p>
           <p className="mt-2 text-2xl font-bold tabular-nums">{loading ? "—" : money(report.collected)}</p>
-          <p className={`mt-2 text-[11px] ${muted}`}>{report.paidSalesCount} ventas completadas en el periodo</p>
+          <p className={`mt-2 text-[11px] ${muted}`}>{report.confirmedPaymentCount} pagos · según fecha de confirmación</p>
         </section>
         <section className={`rounded-2xl border p-5 ${card}`}>
           <p className={`text-xs ${muted}`}>Ventas pendientes de pago</p>
@@ -423,12 +498,42 @@ export default function ReportesPage() {
         </section>
       </div>
 
+      <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
+        <article className={`rounded-2xl border p-5 ${card}`}>
+          <p className={`text-xs ${muted}`}>COGS FIFO neto</p>
+          <p className="mt-2 text-2xl font-bold tabular-nums">{loading ? "—" : !report.hasFifoCostData ? "—" : report.fifoCogs === null ? "Incompleto" : money(report.fifoCogs)}</p>
+          <p className={`mt-2 text-[11px] ${muted}`}>Ventas pagadas del periodo menos ajustes confirmados por devoluciones registradas en el periodo.</p>
+        </article>
+        <article className={`rounded-2xl border p-5 ${card}`}>
+          <p className={`text-xs ${muted}`}>Ajustes COGS por devoluciones</p>
+          <p className="mt-2 text-2xl font-bold tabular-nums">{loading ? "—" : money(report.fifoReturnReduction)}</p>
+          <p className={`mt-2 text-[11px] ${muted}`}>{report.fifoReturnCount} devoluciones · {report.fifoReturnUnits} unidades · {report.pendingFifoReturns} sin costo/origen confirmado</p>
+        </article>
+        <article className={`rounded-2xl border p-5 ${card}`}>
+          <p className={`text-xs ${muted}`}>Utilidad bruta FIFO</p>
+          <p className="mt-2 text-2xl font-bold tabular-nums">{loading ? "—" : report.fifoSalesCount === 0 ? "—" : report.fifoGrossProfit === null ? "Incompleta" : money(report.fifoGrossProfit)}</p>
+          <p className={`mt-2 text-[11px] ${muted}`}>{report.fifoReturnCount > 0 ? "No calculada: el sistema no registra aquí ingresos o reembolsos de ventas devueltas." : report.fifoGrossMargin === null ? "Solo disponible con costos completos en todas las ventas del periodo" : `Margen sobre ventas pagadas: ${report.fifoGrossMargin.toFixed(1)}%`}</p>
+        </article>
+        <article className={`rounded-2xl border p-5 ${card}`}>
+          <p className={`text-xs ${muted}`}>Inventario valorizado FIFO</p>
+          <p className="mt-2 text-2xl font-bold tabular-nums">{loading ? "—" : money(report.inventoryValue)}</p>
+          <p className={`mt-2 text-[11px] ${muted}`}>Capas restantes con costo documentado o verificado</p>
+        </article>
+        <article className={`rounded-2xl border p-5 ${card}`}>
+          <p className={`text-xs ${muted}`}>Inventario con costo pendiente</p>
+          <p className="mt-2 text-2xl font-bold tabular-nums">{loading ? "—" : `${report.pendingInventoryUnits} unidades`}</p>
+          <p className={`mt-2 text-[11px] ${muted}`}>{report.unknownInventoryCostUnits > 0
+            ? `${report.unknownInventoryCostUnits} unidades sin costo asignado${report.hasPendingCandidateValue ? ` · valor provisional ${money(report.pendingInventoryCandidateValue)}` : ""}`
+            : report.hasPendingCandidateValue ? `Valor provisional: ${money(report.pendingInventoryCandidateValue)}` : "Sin costo pendiente de revisión"}</p>
+        </article>
+      </section>
+
       <div className="grid gap-5 xl:grid-cols-[1.4fr_1fr]">
         <section className={`rounded-2xl border p-5 ${card}`}>
           <div className="flex items-start justify-between gap-3">
             <div>
-              <h2 className="font-bold">Ventas completadas</h2>
-              <p className={`mt-1 text-xs ${muted}`}>Importe de ventas con el 100 % del pago confirmado.</p>
+              <h2 className="font-bold">Ventas con pago completo confirmado</h2>
+              <p className={`mt-1 text-xs ${muted}`}>Importe por fecha de confirmación del pago completo.</p>
             </div>
             <span className={`text-xs ${muted}`}>{report.paidSalesCount} ventas · {money(report.paidSalesTotal)}</span>
           </div>
