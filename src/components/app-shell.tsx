@@ -6,7 +6,12 @@ import AppSidebar from "@/components/app-sidebar";
 import { createClient } from "@/lib/supabase/client";
 import { updateDarkMode, updateSidebarCollapsed, useDarkMode, useSidebarCollapsed } from "@/lib/use-dark-mode";
 
-const PUBLIC_PATHS = ["/login", "/forgot-password", "/set-password"];
+const PUBLIC_PATHS = [
+  "/login",
+  "/forgot-password",
+  "/restablecer-contrasena",
+  "/set-password",
+];
 
 const TITLES: Record<string, string> = {
   "/": "Panel de control",

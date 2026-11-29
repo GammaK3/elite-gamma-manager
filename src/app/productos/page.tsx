@@ -36,6 +36,17 @@ type Product = {
   is_active: boolean;
   stock_quantity: number;
 };
+type ProductCostReview = {
+  id: string;
+  product_id: string;
+  reviewed_at: string;
+  previous_cost_price: number;
+  new_cost_price: number;
+  previous_cost_status: string;
+  new_cost_status: string;
+  evidence_source: string;
+  justification: string;
+};
 
 type ProductForm = {
   name: string; sku: string; model_name: string; color: string;
@@ -81,6 +92,8 @@ export default function ProductosPage() {
   const darkMode = useDarkMode();
   const [businessId, setBusinessId] = useState("");
   const [products, setProducts] = useState<Product[]>([]);
+  const [costReviews, setCostReviews] = useState<ProductCostReview[]>([]);
+  const [costReviewSchemaReady, setCostReviewSchemaReady] = useState(false);
   const [fifoBalances, setFifoBalances] = useState<FifoProductBalance[]>([]);
   const [brands, setBrands] = useState<Brand[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -92,6 +105,9 @@ export default function ProductosPage() {
   const [showArchived, setShowArchived] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState<Product | null>(null);
+  const [costReviewProduct, setCostReviewProduct] = useState<Product | null>(null);
+  const [costReviewSource, setCostReviewSource] = useState("Excel de costos históricos");
+  const [costReviewJustification, setCostReviewJustification] = useState("");
   const [typedConfirmation, setTypedConfirmation] = useState("");
 
   // Filtros
@@ -118,7 +134,7 @@ export default function ProductosPage() {
       if (businessError) throw new Error(businessError.message);
       if (!business) throw new Error("No encontramos un negocio asociado a tu cuenta.");
 
-      const [productsResult, brandsResult, categoriesResult, stockResult, fifoResult] = await Promise.all([
+      const [productsResult, brandsResult, categoriesResult, stockResult, fifoResult, costReviewsResult] = await Promise.all([
         supabase.from("products").select(`
           id, sku, name, model_name, color, manufacturer_sku, description,
           brand_id, category_id, cost_price, sale_price, offer_price,
@@ -129,6 +145,7 @@ export default function ProductosPage() {
         supabase.from("categories").select("id, name").eq("business_id", business.id).order("name"),
         supabase.from("product_stock").select("product_id, stock_quantity").eq("business_id", business.id),
         supabase.from("inventory_fifo_product_balances").select("business_id,product_id,product_name,stock_quantity,layer_quantity,quantity_difference,valued_quantity,inventory_value_pen,pending_quantity,pending_candidate_value_pen,unknown_pending_quantity").eq("business_id", business.id),
+        supabase.from("product_cost_reviews").select("id,product_id,reviewed_at,previous_cost_price,new_cost_price,previous_cost_status,new_cost_status,evidence_source,justification").eq("business_id", business.id).order("reviewed_at", { ascending: false }),
       ]);
 
       if (productsResult.error) throw new Error(productsResult.error.message);
@@ -136,6 +153,11 @@ export default function ProductosPage() {
       if (categoriesResult.error) throw new Error(categoriesResult.error.message);
       if (stockResult.error) throw new Error(stockResult.error.message);
       if (fifoResult.error) throw new Error(fifoResult.error.message);
+      const costReviewSchemaMissing = costReviewsResult.error !== null
+        && ["PGRST205", "42P01"].includes(costReviewsResult.error.code);
+      if (costReviewsResult.error && !costReviewSchemaMissing) {
+        throw new Error(costReviewsResult.error.message);
+      }
 
       const stockMap = new Map((stockResult.data ?? []).map((item) => [item.product_id, Number(item.stock_quantity)]));
       const loaded: Product[] = (productsResult.data ?? []).map((p) => ({
@@ -150,6 +172,12 @@ export default function ProductosPage() {
         businessId: business.id,
         products: loaded,
         fifoBalances: (fifoResult.data ?? []).filter((balance) => loaded.some((product) => product.id === balance.product_id)) as FifoProductBalance[],
+        costReviewSchemaReady: !costReviewSchemaMissing,
+        costReviews: (costReviewsResult.data ?? []).map((review) => ({
+          ...review,
+          previous_cost_price: Number(review.previous_cost_price),
+          new_cost_price: Number(review.new_cost_price),
+        })) as ProductCostReview[],
         brands: brandsResult.data ?? [],
         categories: categoriesResult.data ?? [],
       };
@@ -161,6 +189,8 @@ export default function ProductosPage() {
   const applyData = useCallback((data: Awaited<ReturnType<typeof fetchData>>) => {
     setBusinessId(data.businessId);
     setProducts(data.products);
+    setCostReviews(data.costReviews);
+    setCostReviewSchemaReady(data.costReviewSchemaReady);
     setFifoBalances(data.fifoBalances);
     setBrands(data.brands);
     setCategories(data.categories);
@@ -311,6 +341,42 @@ export default function ProductosPage() {
     } finally { setSaving(false); }
   }
 
+  async function handleDocumentProductCost(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    setSuccess("");
+    if (!costReviewProduct || !businessId) return;
+    const evidenceSource = costReviewSource.trim();
+    const justification = costReviewJustification.trim();
+    if (!evidenceSource || !justification) {
+      setError("Indica la fuente y la justificación del costo.");
+      return;
+    }
+    if (costReviewProduct.cost_status !== "pending_review") {
+      setError("Este costo ya no está pendiente de revisión.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const supabase = createClient();
+      const { error: rpcError } = await supabase.rpc("review_product_catalog_cost", {
+        p_business_id: businessId,
+        p_product_id: costReviewProduct.id,
+        p_evidence_source: evidenceSource,
+        p_justification: justification,
+      });
+      if (rpcError) throw new Error(rpcError.message);
+      setSuccess(`El costo de catálogo de “${costReviewProduct.name}” quedó documentado. El importe y el costo FIFO no cambiaron.`);
+      setCostReviewProduct(null);
+      setCostReviewJustification("");
+      await refreshData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudo documentar el costo de catálogo.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function handleDeleteOrArchive() {
     if (!pendingAction || !businessId) return;
     setSaving(true); setError(""); setSuccess("");
@@ -394,6 +460,7 @@ export default function ProductosPage() {
 
           {error && <div role="alert" className="mb-5 rounded-lg border border-red-400/30 bg-red-500/10 p-4 text-sm text-red-400">{error}</div>}
           {success && <div role="status" className="mb-5 rounded-lg border border-green-500/30 bg-green-500/10 p-4 text-sm text-green-500">{success}</div>}
+          {!loading && !costReviewSchemaReady && <div role="status" className="mb-5 rounded-lg border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-600">La documentación de costos de catálogo requiere aplicar la migración 20261129005952 en esta base. El catálogo sigue disponible; el importe y el estado no se modifican.</div>}
 
           {!showArchived && <section className="mb-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             {[
@@ -484,6 +551,7 @@ export default function ProductosPage() {
                 const brand = brands.find((b) => b.id === p.brand_id);
                 const category = categories.find((c) => c.id === p.category_id);
                 const targetBelowCost = p.offer_price !== null && p.offer_price < p.cost_price;
+                const productReviews = costReviews.filter((review) => review.product_id === p.id);
                 return <tr key={p.id} className={`border-b ${darkMode ? "border-[#293241] hover:bg-[#202938]" : "border-[#F0F1F4] hover:bg-[#FAFAFB]"}`}>
                   <td className="px-5 py-4"><p className={`text-sm font-semibold ${title}`}>{p.name}</p><p className={`mt-1 text-[10px] ${muted}`}>{brand?.name ?? "Sin marca"} · {p.model_name ?? "Sin modelo"}{p.color ? ` · ${p.color}` : ""}{category ? ` · ${category.name}` : ""}</p></td>
                   <td className={`px-3 py-4 text-xs ${muted}`}>{p.sku ?? "—"}</td>
@@ -494,7 +562,11 @@ export default function ProductosPage() {
                   <td className={`px-3 py-4 text-sm font-bold ${title}`}>{p.stock_quantity}<p className={`mt-1 text-[10px] ${muted}`}>Mín.: {p.minimum_stock}</p></td>
                   <td className={`px-3 py-4 text-xs ${muted}`}>{conditionLabel(p.condition_status)}</td>
                   <td className="px-3 py-4"><span className={`rounded-full px-2.5 py-1 text-[10px] font-semibold ${p.inventory_status === "verified" ? "bg-green-500/10 text-green-500" : "bg-amber-500/10 text-amber-500"}`}>{p.inventory_status === "verified" ? "Verificado" : "Pendiente"}</span></td>
-                  <td className="px-5 py-4">{showArchived ? <button disabled={saving} type="button" onClick={() => void handleRestore(p)} className="rounded-lg border border-green-500/30 px-3 py-2 text-[11px] font-semibold text-green-500 hover:bg-green-500/10">Restaurar</button> : <button type="button" onClick={() => { setPendingAction(p); setTypedConfirmation(""); setError(""); }} className="rounded-lg border border-red-500/30 px-3 py-2 text-[11px] font-semibold text-red-500 hover:bg-red-500/10">Eliminar</button>}</td>
+                  <td className="px-5 py-4"><div className="flex flex-wrap gap-2">{showArchived ? <button disabled={saving} type="button" onClick={() => void handleRestore(p)} className="rounded-lg border border-green-500/30 px-3 py-2 text-[11px] font-semibold text-green-500 hover:bg-green-500/10">Restaurar</button> : <>
+                    {p.cost_status === "pending_review" && <button type="button" disabled={!costReviewSchemaReady} title={!costReviewSchemaReady ? "Aplicar primero la migración 20261129005952" : undefined} onClick={() => { setCostReviewProduct(p); setCostReviewSource("Excel de costos históricos"); setCostReviewJustification("Costo histórico documentado según el Excel de costos proporcionado por el propietario. No se afirma la existencia de factura."); setError(""); }} className="rounded-lg border border-[#D98B3C]/40 px-3 py-2 text-[11px] font-semibold text-[#D98B3C] hover:bg-[#D98B3C]/10 disabled:cursor-not-allowed disabled:opacity-50">{costReviewSchemaReady ? "Documentar costo" : "Migración pendiente"}</button>}
+                    {productReviews.length > 0 && <button type="button" onClick={() => { setCostReviewProduct(p); setError(""); }} className={`rounded-lg border px-3 py-2 text-[11px] font-semibold ${surface}`}>Historial ({productReviews.length})</button>}
+                    <button type="button" onClick={() => { setPendingAction(p); setTypedConfirmation(""); setError(""); }} className="rounded-lg border border-red-500/30 px-3 py-2 text-[11px] font-semibold text-red-500 hover:bg-red-500/10">Eliminar</button>
+                  </>}</div></td>
                 </tr>;
               })}</tbody></table></div>}
           </section>
@@ -512,6 +584,18 @@ export default function ProductosPage() {
           </div>
           <label className={`mt-5 block text-xs font-semibold ${title}`}>Escribe exactamente el nombre del producto para confirmar:<input autoComplete="off" value={typedConfirmation} onChange={(e) => setTypedConfirmation(e.target.value)} placeholder={pendingAction.name} className={`${field} mt-2`} /></label>
           <div className="mt-6 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => { setPendingAction(null); setTypedConfirmation(""); }} className={`rounded-lg border px-4 py-2.5 text-sm font-semibold ${surface}`}>Cancelar</button><button type="button" disabled={saving || typedConfirmation.trim() !== pendingAction.name} onClick={() => void handleDeleteOrArchive()} className="rounded-lg bg-red-600 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-40">{saving ? "Procesando..." : "Confirmar eliminación"}</button></div>
+        </section>
+      </div>}
+      {costReviewProduct && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4" role="presentation">
+        <section role="dialog" aria-modal="true" aria-labelledby="cost-review-title" className={`max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border p-6 shadow-2xl ${surface}`}>
+          <div className="mb-5 flex items-start justify-between gap-4"><div><p className={`text-[10px] font-bold uppercase tracking-wider ${muted}`}>Evidencia de costo de catálogo</p><h2 id="cost-review-title" className={`mt-1 text-lg font-bold ${title}`}>{costReviewProduct.name}</h2><p className={`mt-1 text-sm ${muted}`}>Importe actual: {money(costReviewProduct.cost_price)} · Estado: {costReviewProduct.cost_status === "documented" ? "Documentado" : costReviewProduct.cost_status === "verified" ? "Verificado" : "Por revisar"}</p></div><button type="button" onClick={() => setCostReviewProduct(null)} className={`rounded-lg border px-3 py-1.5 text-xs ${surface}`}>Cerrar</button></div>
+          {costReviewProduct.cost_status === "pending_review" && <form onSubmit={(event) => void handleDocumentProductCost(event)} className="space-y-4">
+            <p className={`rounded-lg p-3 text-xs leading-5 ${darkMode ? "bg-[#101722] text-[#B6C0CE]" : "bg-[#F6F7F9] text-[#687080]"}`}>La revisión documenta procedencia y conserva el importe. No cambia costos FIFO. “Documentado” no significa “verificado” ni acredita una factura.</p>
+            <label className={`block text-xs font-semibold ${title}`}>Fuente de evidencia<input required maxLength={160} value={costReviewSource} onChange={(event) => setCostReviewSource(event.target.value)} className={`${field} mt-1.5`} /></label>
+            <label className={`block text-xs font-semibold ${title}`}>Justificación<textarea required maxLength={1000} rows={3} value={costReviewJustification} onChange={(event) => setCostReviewJustification(event.target.value)} className={`${field} mt-1.5`} /></label>
+            <div className="flex justify-end gap-2"><button type="button" onClick={() => setCostReviewProduct(null)} className={`rounded-lg border px-4 py-2.5 text-sm font-semibold ${surface}`}>Cancelar</button><button type="submit" disabled={saving} className="rounded-lg bg-[#D98B3C] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">{saving ? "Guardando…" : "Guardar documentación"}</button></div>
+          </form>}
+          <div className="mt-6"><h3 className={`mb-3 text-sm font-bold ${title}`}>Historial de cambios</h3>{costReviews.filter((review) => review.product_id === costReviewProduct.id).length === 0 ? <p className={`text-xs ${muted}`}>Este producto todavía no tiene revisiones de costo de catálogo.</p> : <div className="space-y-3">{costReviews.filter((review) => review.product_id === costReviewProduct.id).map((review) => <article key={review.id} className={`rounded-xl border p-4 ${surface}`}><div className="flex flex-wrap justify-between gap-2"><p className={`text-xs font-semibold ${title}`}>{new Date(review.reviewed_at).toLocaleString("es-PE")} · {review.previous_cost_status} → {review.new_cost_status}</p><p className={`text-xs ${muted}`}>{money(review.previous_cost_price)} → {money(review.new_cost_price)}</p></div><p className={`mt-2 text-xs ${muted}`}>Fuente: {review.evidence_source}</p><p className={`mt-1 whitespace-pre-wrap text-xs leading-5 ${muted}`}>{review.justification}</p></article>)}</div>}</div>
         </section>
       </div>}
     </div>

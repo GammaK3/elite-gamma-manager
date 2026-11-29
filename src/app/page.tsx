@@ -1,9 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import type { Database } from "@/lib/supabase/database";
 import { useDarkMode } from "@/lib/use-dark-mode";
+import SalesOverviewChart from "@/components/sales-overview-chart";
+import { getSalesQueryRange, type RegisteredSale, type SalesPeriod } from "@/lib/sales-overview";
 
 type CashAccountBalance = Database["public"]["Views"]["cash_account_balances"]["Row"] & {
   balance: number;
@@ -82,6 +84,32 @@ type Activity = {
   direction: "in" | "out" | "neutral";
 };
 
+async function fetchRegisteredSales(
+  supabase: ReturnType<typeof createClient>,
+  businessId: string,
+  period: SalesPeriod,
+  now: Date
+): Promise<RegisteredSale[]> {
+  const { start, end } = getSalesQueryRange(period, now);
+  const pageSize = 500;
+  const registeredSales: RegisteredSale[] = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await supabase
+      .from("sales")
+      .select("sale_date,total_amount,status")
+      .eq("business_id", businessId)
+      .gte("sale_date", start.toISOString())
+      .lt("sale_date", end.toISOString())
+      .order("sale_date", { ascending: true })
+      .range(offset, offset + pageSize - 1);
+    if (error) throw new Error(`Ventas registradas: ${error.message}`);
+    const page = data ?? [];
+    registeredSales.push(...page);
+    if (page.length < pageSize) break;
+  }
+  return registeredSales;
+}
+
 function money(value: number) {
   return new Intl.NumberFormat("es-PE", {
     style: "currency",
@@ -153,7 +181,15 @@ export default function DashboardPage() {
   const [fifoReturnCosts, setFifoReturnCosts] = useState<FifoReturnCost[]>([]);
   const [movements, setMovements] = useState<CashMovement[]>([]);
   const [sales, setSales] = useState<Sale[]>([]);
-  const [registeredSalesThisMonth, setRegisteredSalesThisMonth] = useState<Array<{ sale_date: string; total_amount: number | string; status: string }>>([]);
+  const [registeredSalesInRange, setRegisteredSalesInRange] = useState<RegisteredSale[]>([]);
+  const [salesPeriod, setSalesPeriod] = useState<SalesPeriod>("month");
+  const [salesLoading, setSalesLoading] = useState(true);
+  const [salesError, setSalesError] = useState("");
+  const [dashboardNow, setDashboardNow] = useState<Date | null>(null);
+  const [businessId, setBusinessId] = useState<string | null>(null);
+  const loadVersion = useRef(0);
+  const salesPeriodRef = useRef<SalesPeriod>("month");
+  const salesQueryVersion = useRef(0);
   const [pendingSaleBalances, setPendingSaleBalances] = useState<PendingSaleBalance[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [stockRows, setStockRows] = useState<StockRow[]>([]);
@@ -163,7 +199,12 @@ export default function DashboardPage() {
   const [customerCount, setCustomerCount] = useState(0);
 
   const loadData = useCallback(async (showLoading = true) => {
+    const requestVersion = ++loadVersion.current;
+    const salesRequestVersion = ++salesQueryVersion.current;
+    const requestedSalesPeriod = salesPeriodRef.current;
     if (showLoading) setLoading(true);
+    setSalesLoading(true);
+    setSalesError("");
     setError("");
     try {
       const supabase = createClient();
@@ -256,21 +297,7 @@ export default function DashboardPage() {
       if (failed) throw new Error(`${failed[0]}: ${failed[1]?.message}`);
 
       const pageSize = 500;
-      const registeredSales: Array<{ sale_date: string; total_amount: number | string; status: string }> = [];
-      for (let offset = 0; ; offset += pageSize) {
-        const { data, error: registeredSalesError } = await supabase
-          .from("sales")
-          .select("sale_date,total_amount,status")
-          .eq("business_id", business.id)
-          .gte("sale_date", monthStart.toISOString())
-          .lt("sale_date", nextMonthStart.toISOString())
-          .order("sale_date", { ascending: true })
-          .range(offset, offset + pageSize - 1);
-        if (registeredSalesError) throw new Error(`Ventas registradas: ${registeredSalesError.message}`);
-        const page = data ?? [];
-        registeredSales.push(...page);
-        if (page.length < pageSize) break;
-      }
+      const registeredSales = await fetchRegisteredSales(supabase, business.id, requestedSalesPeriod, monthAnchor);
 
       const fifoReturnsThisMonth: FifoReturnCost[] = [];
       for (let offset = 0; ; offset += pageSize) {
@@ -345,6 +372,9 @@ export default function DashboardPage() {
         }
       }
 
+      if (requestVersion !== loadVersion.current) return;
+
+      setBusinessId(business.id);
       setCashBalances((cashBalancesResult.data ?? []).map((balance) => ({
         ...balance,
         balance: Number(balance.balance ?? 0),
@@ -352,9 +382,10 @@ export default function DashboardPage() {
       setFifoBalances((fifoBalancesResult.data ?? []) as FifoProductBalance[]);
       setFifoSaleCosts(fifoSalesThisMonth);
       setFifoReturnCosts(fifoReturnsThisMonth);
+      setDashboardNow(monthAnchor);
       setMovements((movementsResult.data ?? []) as CashMovement[]);
       setSales((salesResult.data ?? []) as Sale[]);
-      setRegisteredSalesThisMonth(registeredSales);
+      if (salesRequestVersion === salesQueryVersion.current) setRegisteredSalesInRange(registeredSales);
       setPendingSaleBalances(pendingSales.map((sale) => ({
         ...sale,
         confirmed_payments: confirmedPaymentsBySale.get(sale.id) ?? 0,
@@ -367,16 +398,57 @@ export default function DashboardPage() {
       setCustomerCount(customersResult.count ?? 0);
       setLastUpdated(new Date().toISOString());
     } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : "No se pudo cargar el resumen general.");
+      if (requestVersion === loadVersion.current) {
+        const message = loadError instanceof Error ? loadError.message : "No se pudo cargar el resumen general.";
+        setError(message);
+        setSalesError(message);
+      }
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (requestVersion === loadVersion.current) {
+        setLoading(false);
+        setRefreshing(false);
+        setSalesLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void Promise.resolve().then(() => loadData(true));
   }, [loadData]);
+
+  const handleSalesPeriodChange = useCallback((period: SalesPeriod) => {
+    salesPeriodRef.current = period;
+    setSalesPeriod(period);
+    setSalesError("");
+    const requestVersion = ++salesQueryVersion.current;
+    if (period === "month") {
+      setSalesLoading(false);
+      return;
+    }
+    if (!businessId) {
+      setSalesError("No se encontró el negocio para consultar las ventas.");
+      setSalesLoading(false);
+      return;
+    }
+
+    const queryDate = new Date();
+    setSalesLoading(true);
+    void fetchRegisteredSales(createClient(), businessId, period, queryDate)
+      .then((registeredSales) => {
+        if (requestVersion === salesQueryVersion.current) {
+          setRegisteredSalesInRange(registeredSales);
+          setDashboardNow(queryDate);
+        }
+      })
+      .catch((salesLoadError: unknown) => {
+        if (requestVersion === salesQueryVersion.current) {
+          setSalesError(salesLoadError instanceof Error ? salesLoadError.message : "No se pudieron cargar las ventas de este período.");
+        }
+      })
+      .finally(() => {
+        if (requestVersion === salesQueryVersion.current) setSalesLoading(false);
+      });
+  }, [businessId]);
 
   const activeCashBalances = useMemo(
     () => cashBalances.filter((account) => account.is_active === true),
@@ -400,7 +472,12 @@ export default function DashboardPage() {
   );
 
   const metrics = useMemo(() => {
-    const registeredSales = registeredSalesThisMonth.filter((sale) => !["draft", "cancelled"].includes(sale.status));
+    const monthStart = dashboardNow ? new Date(dashboardNow.getFullYear(), dashboardNow.getMonth(), 1) : null;
+    const nextMonthStart = dashboardNow ? new Date(dashboardNow.getFullYear(), dashboardNow.getMonth() + 1, 1) : null;
+    const registeredSales = dashboardNow && monthStart && nextMonthStart ? registeredSalesInRange.filter((sale) => {
+      const saleDate = new Date(sale.sale_date);
+      return saleDate >= monthStart && saleDate < nextMonthStart && !["draft", "cancelled"].includes(sale.status);
+    }) : [];
     const pendingBalances = pendingSaleBalances.map((sale) => Math.max(
       0,
       Number(sale.total_amount ?? 0) - sale.confirmed_payments
@@ -466,7 +543,7 @@ export default function DashboardPage() {
       unverifiedCount: unverifiedAmounts.length,
       pendingDiscrepancyCount: pendingDiscrepancies.length,
     };
-  }, [registeredSalesThisMonth, pendingSaleBalances, fifoBalances, fifoSaleCosts, fifoReturnCosts, products, stockMap, expenses, receivables, discrepancies]);
+  }, [registeredSalesInRange, dashboardNow, pendingSaleBalances, fifoBalances, fifoSaleCosts, fifoReturnCosts, products, stockMap, expenses, receivables, discrepancies]);
 
   const activity = useMemo<Activity[]>(() => {
     const cashEvents: Activity[] = movements.slice(0, 8).map((movement) => ({
@@ -550,6 +627,16 @@ export default function DashboardPage() {
             </a>
           ))}
         </section>
+
+        <SalesOverviewChart
+          sales={registeredSalesInRange}
+          period={salesPeriod}
+          onPeriodChange={handleSalesPeriodChange}
+          loading={salesLoading}
+          darkMode={isDark}
+          now={dashboardNow}
+          error={salesError}
+        />
 
         <section className={`mt-5 rounded-xl border p-5 ${panel}`}>
           <div className="flex flex-wrap items-start justify-between gap-3">

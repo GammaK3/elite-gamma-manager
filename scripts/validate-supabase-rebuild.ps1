@@ -324,12 +324,12 @@ process.stdout.write(JSON.stringify({
     if ($LASTEXITCODE -ne 0) { throw "Docker is not running or is unavailable: $dockerInfo" }
 
     # This snapshot contains migration 1-4 outcomes. The isolated baseline is
-    # the snapshot plus only migration 5-9. See AUDIT_STATUS.md for the evidence.
+    # the snapshot plus only migration 5-10. See AUDIT_STATUS.md for the evidence.
     $baselineMigrationVersions = @(
         '20261125141600', '20261125141718', '20261125141738', '20261125144721'
     )
     $incrementalMigrationVersions = @(
-        '20261125192035', '20261126003000', '20261126004000', '20261127175107', '20261128203415'
+        '20261125192035', '20261126003000', '20261126004000', '20261127175107', '20261128203415', '20261129005952'
     )
     $activeMigrations = @(
         Get-ChildItem -LiteralPath $sourceMigrations -Filter '*.sql' -File |
@@ -338,7 +338,7 @@ process.stdout.write(JSON.stringify({
     )
     $activeVersions = @($activeMigrations | ForEach-Object { $_.BaseName.Substring(0, 14) })
     if (($activeVersions -join ',') -ne ((@($baselineMigrationVersions + $incrementalMigrationVersions) | Sort-Object) -join ',')) {
-        throw "Active migration set differs from the audited 1-9 inventory. Found: $($activeVersions -join ',')"
+        throw "Active migration set differs from the audited 1-10 inventory. Found: $($activeVersions -join ',')"
     }
 
     foreach ($migration in $activeMigrations) {
@@ -665,7 +665,7 @@ fs.writeFileSync(destination, JSON.stringify(source, null, 2) + '\n', { encoding
     if ($columnSpecs.Count -ne ($tableColumnMap.Values | ForEach-Object { $_.Count } | Measure-Object -Sum).Sum) {
         throw 'The source-derived column attribute manifest is incomplete; aborting rather than checking names only.'
     }
-    if ($tableColumnMap.Count -ne 29) { throw "Source-derived table manifest expected 29 public tables; parsed $($tableColumnMap.Count). Refusing weak validation." }
+    if ($tableColumnMap.Count -ne 30) { throw "Source-derived table manifest expected 30 public tables; parsed $($tableColumnMap.Count). Refusing weak validation." }
 
     $constraintNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $indexNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -857,7 +857,9 @@ WITH expected_tables(name) AS (VALUES
   ('public.register_sale_return(uuid,uuid,uuid,uuid,integer,text)'),
   ('public.receive_purchase(uuid,uuid)'),
   ('public.receive_purchase_stock()'),
-  ('public.guard_purchase_expense_draft()')
+  ('public.guard_purchase_expense_draft()'),
+  ('public.guard_product_cost_review()'),
+  ('public.review_product_catalog_cost(uuid,uuid,text,text)')
 ), required_view_definitions(name, body_fragment) AS (VALUES
   ('cash_account_balances','cash_movements'),
   ('inventory_fifo_product_balances','inventory_cost_layers'),
@@ -878,6 +880,8 @@ WITH expected_tables(name) AS (VALUES
   ('inventory_cost_layer_reviews_inventory_cost_layer_id_fkey',ARRAY['inventory_cost_layer_id']::text[],'public','inventory_cost_layers',ARRAY['id']::text[]),
   ('inventory_cost_layer_reviews_reviewed_by_fkey',ARRAY['reviewed_by']::text[],'auth','users',ARRAY['id']::text[]),
   ('inventory_cost_layer_reviews_business_layer_fkey',ARRAY['business_id','inventory_cost_layer_id']::text[],'public','inventory_cost_layers',ARRAY['business_id','id']::text[]),
+  ('product_cost_reviews_business_product_fk',ARRAY['business_id','product_id']::text[],'public','products',ARRAY['business_id','id']::text[]),
+  ('product_cost_reviews_reviewed_by_fkey',ARRAY['reviewed_by']::text[],'auth','users',ARRAY['id']::text[]),
   ('purchase_expenses_purchase_fk',ARRAY['business_id','purchase_id']::text[],'public','purchases',ARRAY['business_id','id']::text[])
 ), core_function_bodies(signature, body_fragment) AS (VALUES
   ('public.process_inventory_fifo_movement(uuid,boolean)','inventory_cost_allocations'),
@@ -889,7 +893,9 @@ WITH expected_tables(name) AS (VALUES
   ('public.register_sale_return(uuid,uuid,uuid,uuid,integer,text)','sale-return:'),
   ('public.receive_purchase(uuid,uuid)','purchase_expenses'),
   ('public.receive_purchase_stock()','stock_movements'),
-  ('public.guard_purchase_expense_draft()','for update')
+  ('public.guard_purchase_expense_draft()','for update'),
+  ('public.guard_product_cost_review()','app.product_cost_review_id'),
+  ('public.review_product_catalog_cost(uuid,uuid,text,text)','p_evidence_source is null')
 ), expected_columns_check AS (
   SELECT e.table_name, e.column_name
   FROM expected_columns e
@@ -1186,6 +1192,30 @@ report AS (
           WHERE p.oid=to_regprocedure('public.guard_purchase_expense_draft()')
             AND a.grantee=0 AND a.privilege_type='EXECUTE'
         ),
+      'product_cost_review_authenticated_select_only',
+        has_table_privilege('authenticated','public.product_cost_reviews','SELECT')
+        AND NOT has_table_privilege('authenticated','public.product_cost_reviews','INSERT')
+        AND NOT has_table_privilege('authenticated','public.product_cost_reviews','UPDATE')
+        AND NOT has_table_privilege('authenticated','public.product_cost_reviews','DELETE')
+        AND NOT has_table_privilege('anon','public.product_cost_reviews','SELECT')
+        AND NOT has_table_privilege('service_role','public.product_cost_reviews','SELECT'),
+      'product_cost_review_rpc_authenticated_only',
+        has_function_privilege('authenticated','public.review_product_catalog_cost(uuid,uuid,text,text)','EXECUTE')
+        AND NOT has_function_privilege('anon','public.review_product_catalog_cost(uuid,uuid,text,text)','EXECUTE')
+        AND NOT has_function_privilege('service_role','public.review_product_catalog_cost(uuid,uuid,text,text)','EXECUTE')
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+          WHERE p.oid=to_regprocedure('public.review_product_catalog_cost(uuid,uuid,text,text)')
+            AND a.grantee=0 AND a.privilege_type='EXECUTE'
+        ),
+      'product_cost_review_trigger_guard_not_callable',
+        NOT has_function_privilege('authenticated','public.guard_product_cost_review()','EXECUTE')
+        AND NOT has_function_privilege('anon','public.guard_product_cost_review()','EXECUTE')
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+          WHERE p.oid=to_regprocedure('public.guard_product_cost_review()')
+            AND a.grantee=0 AND a.privilege_type='EXECUTE'
+        ),
       'cash_balance_view_anon_denied',
         NOT has_table_privilege('anon','public.cash_account_balances','SELECT')
         AND NOT has_table_privilege('anon','public.cash_account_balances','INSERT')
@@ -1258,11 +1288,14 @@ SELECT to_jsonb(report) || jsonb_build_object(
     AND (grants->>'purchase_rpc_auth_only')::boolean
     AND (grants->>'audited_review_auth_only')::boolean
     AND (grants->>'expense_guard_not_callable')::boolean
+    AND (grants->>'product_cost_review_authenticated_select_only')::boolean
+    AND (grants->>'product_cost_review_rpc_authenticated_only')::boolean
+    AND (grants->>'product_cost_review_trigger_guard_not_callable')::boolean
     AND (grants->>'cash_balance_view_anon_denied')::boolean
     AND (grants->>'cash_balance_view_public_denied')::boolean
     AND (grants->>'cash_balance_view_authenticated_select_only')::boolean
     AND (grants->>'cash_balance_view_service_role_select_only')::boolean
-    AND applied_post_baseline_migrations=5
+    AND applied_post_baseline_migrations=6
 ) AS isolated_schema_check
 FROM report;
 "@
@@ -1320,8 +1353,8 @@ FROM report;
     $testOutput = & $script:SupabaseCli test db --workdir $script:TempRoot 2>&1 | Out-String
     Write-Host $testOutput
     if ($LASTEXITCODE -ne 0) { throw 'pgTAP failed on the isolated reconstruction.' }
-    if ($testOutput -notmatch '(?i)Tests\s*=\s*110' -or $testOutput -notmatch '(?i)Result:\s*PASS') {
-        throw 'pgTAP exited successfully but did not report exactly 110 passing tests.'
+    if ($testOutput -notmatch '(?i)Tests\s*=\s*135' -or $testOutput -notmatch '(?i)Result:\s*PASS') {
+        throw 'pgTAP exited successfully but did not report exactly 135 passing tests.'
     }
 
     Write-Host 'Isolated reconstruction and pgTAP completed. The temporary stack is intentionally retained.'

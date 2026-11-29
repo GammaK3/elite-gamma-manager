@@ -566,3 +566,196 @@ Comando aplicado: `supabase migration up --workdir C:\Users\daniv\AppData\Local\
 ### Estado final
 
 ACL de `public.cash_account_balances`: **CORREGIDO Y VERIFICADO**. Comparación estructural: **PASS**. pgTAP: **PASS, 110/110**. La corrección queda versionada en la migración nueva y cubierta por el importador de reconstrucción y pruebas. No se reconstruyó el stack; no se modificaron el snapshot, datos de negocio, la base original ni Supabase remoto.
+## Diagnóstico del error Dashboard FIFO en la base local habitual (2026-11-28)
+
+**Resultado: CORREGIDO SIN PRUEBA COMPLETA del Dashboard; PENDIENTE validar la conexión del frontend al stack local.** No se aplicó migración ni se modificaron datos.
+
+### Evidencia local
+
+- `supabase migration list --local --workdir .` — **exit code 0**, destino `127.0.0.1:54322`; enumera como aplicadas localmente las nueve versiones activas: `20261125141600`, `20261125141718`, `20261125141738`, `20261125144721`, `20261125192035`, `20261126003000`, `20261126004000`, `20261127175107`, `20261128203415`.
+- `supabase/migrations/20261125192035_fifo_perpetual_inventory.sql` — crea `public.inventory_fifo_product_balances` mediante `CREATE OR REPLACE VIEW`; es una vista (`relkind = v`), no tabla ni vista materializada. Concede SELECT a `authenticated`.
+- `supabase db query --read-only --file <diagnóstico> --workdir .` — **exit code 0** en la base habitual. `to_regclass` resolvió la vista; `has_table_privilege('authenticated', ..., 'SELECT') = true`, INSERT para authenticated = false y SELECT para anon = false. La definición coincide con la vista de la migración.
+- `supabase db query --workdir . "NOTIFY pgrst, 'reload schema';"` — **exit code 0**, respuesta `NOTIFY`, destino local `127.0.0.1:54322`. Se pidió recargar la caché de esquema local de PostgREST.
+- Consulta read-only de agregados sobre la vista — **exit code 0**; la vista ejecuta y devuelve cero filas de productos, stock, capas y valorización. Esta base local no contiene fixtures de inventario con los que validar un importe FIFO no nulo.
+- Puerto PostgreSQL `54322` y API local `54321`: escuchando. La CLI no pudo inspeccionar la salud de contenedores (`docker` y `podman` no están disponibles en PATH); `psql` tampoco está instalado.
+
+### Causa y limitación
+
+La vista no falta en la base local y su migración ya está registrada, así que no corresponde ejecutar migraciones. El error inicial es compatible con caché de esquema PostgREST desactualizada; se envió la recarga local, pero no se pudo probar una petición autenticada del Dashboard contra esa API.
+
+La comprobación de configuración mostró que `.env.local` apunta a un host Supabase externo (`APP_TARGET=NON_LOCAL`). Por la restricción de no contactar Supabase remoto, no se envió ninguna solicitud a ese host. Por lo tanto, la captura del Dashboard no queda atribuida al stack local y el recorrido completo del navegador permanece pendiente. Para validar localmente, el propietario debe configurar el frontend para usar `http://127.0.0.1:54321` y la publishable key/anon key local correspondiente, reiniciar Next.js y abrir el Dashboard; no se cambió `.env.local` ni se alteraron credenciales.
+
+### Archivos afectados
+
+- `AUDIT_STATUS.md` — añadido este resultado diagnóstico.
+
+No se modificaron migraciones, el Dashboard, el snapshot, las credenciales, datos, Supabase remoto ni la base local mediante DDL/DML. No se ejecutó `db reset`, `db push` ni migration repair.
+
+## Fases 2–7: comparación LOCAL vs WEB (2026-11-28)
+
+Alcance: consultas de solo lectura sobre la base local habitual y Supabase WEB. No se cambiaron datos, migraciones, variables de entorno, revisiones FIFO ni usuarios. No se repitió la prueba FIFO aislada.
+
+### Resultado comparativo
+
+| Área | LOCAL | WEB | Resultado |
+|---|---|---|---|
+| Estructura de aplicación | 432 columnas, 204 constraints, 44 funciones, 99 índices, 7 vistas, 11 triggers de aplicación, 29 estados RLS y 50 políticas | Mismos conteos; fingerprints estructurales idénticos por categoría | **PASS** para objetos de aplicación. Se excluyeron objetos propiedad de extensiones y triggers internos de FK. El inventario de esta fase no vuelve a certificar ACL; véase la sección de ACL anterior. |
+| Historial de migraciones | CLI reportó las 9 versiones del repositorio; una consulta SQL directa no encontró `supabase_migrations.schema_migrations` | CLI reportó las mismas 9 versiones | **PENDIENTE**: la evidencia SQL local contradice la salida de la CLI. No se inventó ni reparó historial. No afirmar que el ledger local está alineado hasta resolver esa discrepancia de forma no destructiva. |
+| Datos comerciales | 28 tablas comparadas por cantidad y fingerprint de contenido | Las mismas 28 cantidades y fingerprints; coinciden | **PASS** para las tablas comparadas. No se reimportaron datos. La tabla de auditoría FIFO tiene 4 eventos en ambos lados y coincide su contenido lógico (fingerprint `e48627286aa1cd33022a8b2816913065`); sus IDs/fechas generados no se usaron como criterio de igualdad. |
+| Auth | 1 usuario, UUID propietario `00ad8560-5fc7-4509-a278-a26e401dbc00`, 1 identidad | Mismo usuario/UUID e identidad; fingerprint de identidad `cb25391ffa044bb0e722f3236da88c27` | **PASS**. No se consultaron ni copiaron sesiones o refresh tokens. |
+| Costos de catálogo | 4 productos Redragon tienen los importes indicados y `cost_status=pending_review` | Los mismos importes y estados | **CORREGIDO SIN PRUEBA COMPLETA / PENDIENTE** para documentar a nivel de producto. El código actual solo crea productos y no expone una edición de `products.cost_status`; la revisión FIFO existente modifica capas, no el estado de catálogo. No se alteró ningún producto ni Logitech. |
+| FIFO | Fase 1 confirmada previamente: cuatro capas/revisiones alineadas; 0 pendientes y 0 desconocidas en WEB | Igual según resultado confirmado | **PASS heredado**: prueba aislada 71/71, no repetida en esta fase. No hubo movimientos ni revisiones nuevos. |
+
+### Costos Redragon leídos
+
+- Shiva negro `14335b47-6583-459c-80ca-5262dd8afdc1`: S/ 106.47.
+- Kumara negro + keycaps `25587718-a361-44c3-becf-749dc85d9b1b`: S/ 136.89.
+- Kumara blanco + keycaps `6bdc73b1-df0d-4062-aa9c-e28691b078d1`: S/ 136.89.
+- Combo Kumara + Griffin `4a6c21fc-1527-495a-a6ec-0346215f8a72`: S/ 190.13.
+
+Los importes coinciden en LOCAL y WEB. El estado pendiente indica que no se documentaron en el catálogo. La fuente indicada por el propietario es el Excel; no se afirma que existan facturas. No hay un flujo de aplicación existente para registrar esa evidencia en los productos. Se requiere implementar o autorizar un flujo de documentación de costo de catálogo antes de cambiar esos estados; no se sustituyó por la revisión de capas FIFO.
+
+### Evidencia y limitaciones
+
+- Estructura: fingerprints normalizados iguales por cada categoría indicada; objetos de extensiones excluidos para comparar el esquema propio de la aplicación.
+- Datos: 28 tablas de negocio con comparación de conteo y fingerprint por contenido; coincidencia completa. Cuatro eventos de revisión comparados por sus campos lógicos, sin exigir igualdad de IDs/fechas generados independientemente.
+- Auth: comparación de conteos, UUID esperado e identidad. No se probaron credenciales en esta fase porque el inicio de sesión local ya estaba confirmado.
+- Migraciones: salida de CLI 9/9 coincidente, pero la consulta directa a la tabla local de historial informó que no existe. Es una limitación real pendiente; no se ejecutó `migration repair`.
+- FIFO: se conserva el resultado aprobado 71/71 de la fase anterior como evidencia previa, no como prueba ejecutada en esta fase.
+
+**Cierre de fases:** datos comerciales, estructura de aplicación y Auth comparados y coincidentes. La sincronización total no se declara cerrada mientras siga pendiente la discrepancia del ledger local y la documentación de `products.cost_status` mediante un flujo legítimo de catálogo.
+
+
+## Continuación de sincronización y documentación de costos de catálogo (2026-11-28)
+
+### Historial de migraciones
+
+- Antes de reconciliar, el stack local habitual respondió en `127.0.0.1:54322` y `to_regclass('supabase_migrations.schema_migrations')` devolvió NULL.
+- Verifiqué con consultas read-only los efectos identificadores de las nueve versiones existentes: índices de la versión 20261125141600; ACL/función legacy y vista de las versiones 20261125141718 y 20261125141738; vista de caja; objetos/columnas FIFO; gastos de compra y su trigger; función de recepción de gastos; validación de estado de compra; ACL de service_role. Los nueve marcadores dieron true.
+- Comando local-only ejecutado: `supabase migration repair --status applied 20261125141600 20261125141718 20261125141738 20261125144721 20261125192035 20261126003000 20261126004000 20261127175107 20261128203415 --workdir .`. Exit code 0. No se cambió esquema ni se reparó WEB.
+- Verificación posterior: `supabase_migrations.schema_migrations` existe y tiene 9 versiones; `supabase migration list --workdir .` muestra nueve aplicadas en el target local habitual y la versión nueva 20261129005952 pendiente.
+
+Salida de `supabase migration list --workdir .` (target local; el campo `local` es la lista de archivos y `remote` representa el historial del target actual, que aquí es la DB local):
+
+```text
+Target: local stack (127.0.0.1:54322)
+Skipping migration 20261125192035_fifo_perpetual_inventory.sql.20261125_180947.bak... (file name must match pattern "<timestamp>_name.sql")
+{"migrations":[{"local":"20261125141600","remote":"20261125141600","time":"2026-11-25 14:16:00"},{"local":"20261125141718","remote":"20261125141718","time":"2026-11-25 14:17:18"},{"local":"20261125141738","remote":"20261125141738","time":"2026-11-25 14:17:38"},{"local":"20261125144721","remote":"20261125144721","time":"2026-11-25 14:47:21"},{"local":"20261125192035","remote":"20261125192035","time":"2026-11-25 19:20:35"},{"local":"20261126003000","remote":"20261126003000","time":"2026-11-26 00:30:00"},{"local":"20261126004000","remote":"20261126004000","time":"2026-11-26 00:40:00"},{"local":"20261127175107","remote":"20261127175107","time":"2026-11-27 17:51:07"},{"local":"20261128203415","remote":"20261128203415","time":"2026-11-28 20:34:15"},{"local":"20261129005952","remote":"","time":"2026-11-29 00:59:52"}],"message":"Migrations listed","target":{"kind":"local","host":"127.0.0.1","port":54322}}
+```
+
+`supabase migration list --remote --workdir .` no pudo autenticarse, exit code 1:
+
+```text
+Target: project (xgrqouublypuzelntndx) · production
+{"target":{"kind":"linked","project_ref":"xgrqouublypuzelntndx","environment":"production"},"_tag":"Error","error":{"code":"AccessTokenRequiredError","message":"Access token not provided. Supply an access token by running `supabase login` or setting the SUPABASE_ACCESS_TOKEN environment variable."}}
+```
+
+La lectura por Supabase MCP, que sí es de solo lectura, enumera en WEB estas nueve versiones: 20261125141600, 20261125141718, 20261125141738, 20261125144721, 20261125192035, 20261126003000, 20261126004000, 20261127175107 y 20261128203415.
+
+### Tabla pública omitida previamente
+
+La tabla 29 era `public.inventory_cost_layer_reviews`. Lecturas read-only en LOCAL y WEB: 4 filas en cada lado; fingerprint lógico idéntico `df0135a73196f681780358c5b6b810aa`, calculado con negocio, capa, revisor, importes/estados anterior y nuevo, y justificación. La comparación no exige igualdad de IDs/fechas generados de forma independiente. No se copió ninguna fila.
+
+### Flujo documentado de costo de catálogo
+
+- Migración creada por `supabase migration new document_product_catalog_cost`: `20261129005952_document_product_catalog_cost.sql`.
+- Añade `product_cost_reviews` con monto previo/nuevo, estado previo/nuevo, usuario, fecha, fuente de evidencia y justificación. RLS permite lectura al propietario; las escrituras directas a la auditoría están revocadas.
+- RPC `review_product_catalog_cost(uuid, uuid, text, text)`: verifica `auth.uid()` y `owns_business`, bloquea el producto, permite únicamente `pending_review → documented`, registra auditoría y conserva el monto. Nunca asigna `verified`.
+- Trigger `products_guard_cost_review` impide cambios directos al importe o estado. El RPC usa una marca transaccional ligada al ID de auditoría.
+- Interfaz en `src/app/productos/page.tsx` añade formulario, fuente y justificación, e historial visible. Texto explícito: documentado no equivale a verificado ni afirma factura. Si la tabla aún no existe, el catálogo sigue disponible y la interfaz indica que la migración está pendiente; no habilita el botón de revisión.
+- Tipos en `src/lib/supabase/database.ts`; pgTAP nuevo en `supabase/tests/product_cost_reviews.test.sql` con 25 aserciones; el validador reconoce la migración, tabla, FK, función, trigger, privilegios y 135 pruebas totales.
+
+### Validación
+
+- El stack aislado existente `cca4209d` (127.0.0.1:56149) estaba vacío de negocios, productos, usuarios y revisiones antes de esta prueba; no se reinició ni reconstruyó.
+- `supabase migration up` aplicó allí la primera versión del nuevo archivo, exit code 0. Al endurecer después la protección del costo, instalé las definiciones finales del trigger y RPC extraídas de la migración en sentencias individuales; cada comando terminó correctamente. La migración completa no se volvió a ejecutar porque esa versión ya figuraba aplicada en el stack temporal.
+- La copia temporal de la migración y del test fue actualizada y los SHA-256 coincidieron con los archivos fuente. El stack temporal ahora conserva únicamente los fixtures sintéticos de validación (1 usuario, 1 negocio, 2 productos y 2 eventos de revisión); no se eliminaron.
+- Prueba SQL aislada con rol `authenticated` y claims de propietario: **PASS** para guardar documented con auditoría y monto idéntico; **PASS** para RLS que oculta el evento a otro negocio; **PASS** al rechazar al otro negocio, una revisión duplicada, cambiar directamente el estado a verified y cambiar directamente el importe. Lectura final confirmó status documented, importes 106.47/136.89 sin cambios y eventos con usuario/fecha/fuente/justificación.
+- `supabase test db 'supabase/tests/product_cost_reviews.test.sql' --workdir <cca4209d>`: **BLOQUEADO**, exit code 1 porque el ejecutable del CLI requiere Docker/Podman para pgTAP y ninguno está disponible. La prueba pgTAP está añadida; no afirmo que haya pasado.
+- `npx.cmd tsc --noEmit`: PASS. `npm.cmd run lint`: PASS. `npm.cmd run build`: PASS. Parser de PowerShell: PASS; plan pgTAP y aserciones: 25/25.
+- `supabase db dump --schema auth,public` para el stack local falló con `DockerRunError: docker: command not found (podman also not found)`. **No se creó un respaldo**.
+- La migración nueva sigue pendiente en el stack local habitual y WEB. No se aplicó a ninguno. Los cuatro costos Redragon permanecen sin cambios y `pending_review`; no se alteró Logitech. No se cambiaron costos FIFO ni datos comerciales existentes, ni se tocaron las cuatro revisiones o usuarios reales. Los fixtures creados existen solo en el stack aislado descrito arriba.
+
+### Estado / bloqueo para cierre
+
+Código y migración: **CORREGIDOS SIN PRUEBA PGtAP COMPLETA**; la validación SQL directa en el stack temporal pasó. La suite pgTAP de 25 aserciones: **PENDIENTE** por falta de Docker/Podman. Aplicación a LOCAL y WEB, respaldo previo y documentación autenticada de los cuatro productos: **BLOQUEADOS** hasta que el entorno Windows permita crear respaldos y el CLI esté autenticado. El CLI remoto requiere `supabase login`; no se solicitó ni expuso token o contraseña. No se modificó WEB ni la base local habitual con la nueva migración.
+
+## Continuación: respaldo y despliegue de product cost reviews (2026-11-28)
+
+**Resultado de esta sesión: BLOQUEADO antes de cualquier cambio de esquema o datos.** Se respetaron el orden respaldo → pruebas → LOCAL → dry-run WEB → WEB → revisiones autenticadas. Ningún paso de escritura se ejecutó porque no se pudieron cumplir sus prerequisitos de seguridad.
+
+### Comprobaciones ejecutadas
+
+- `docker info --format '{{.ServerVersion}}'`: **FAIL**, PowerShell no encuentra el comando `docker`. No se encontró `docker.exe` en las rutas estándar de Docker Desktop comprobadas ni servicio `com.docker.service` visible.
+- `supabase status --workdir .`: **FAIL**, `DockerRunError: docker: command not found (podman also not found)`.
+- Puertos consultados con `Get-NetTCPConnection`: `54321`, `54322` y `56149` sin listener. El stack local habitual y el temporal `cca4209d` no están disponibles en esta sesión.
+- `supabase migration list --remote --workdir .`: **FAIL**, CLI v3.4.0 apunta al proyecto esperado, pero responde `AccessTokenRequiredError`; en el proceso actual no hay `SUPABASE_ACCESS_TOKEN` ni token de CLI disponible. No se mostró ni solicitó ningún secreto.
+- `supabase test db 'supabase/tests/product_cost_reviews.test.sql' --workdir .`: **FAIL antes de ejecutar pruebas**, `DockerRunError` por Docker/Podman no disponible. No hubo resultado pgTAP ni número de aserciones ejecutadas (0 ejecutadas).
+- `supabase db push --help`: confirmó que `--dry-run` existe; no se invocó contra WEB porque la suite y el despliegue LOCAL no pudieron completarse, no hay respaldo validado y el CLI no tiene acceso remoto en esta sesión.
+- El archivo de migración existe (`supabase/migrations/20261129005952_document_product_catalog_cost.sql`, 5,676 bytes) y el archivo de prueba existe (`supabase/tests/product_cost_reviews.test.sql`, 8,752 bytes). Su existencia no equivale a validación ni aplicación.
+- `Get-Command pg_dump,psql,docker,podman`: no encontró ejecutables disponibles.
+
+### Respaldos
+
+No se generaron archivos de respaldo: sin Docker/`pg_dump` no se puede respaldar LOCAL y sin sesión CLI autenticada ni conexión de dump validada no se puede respaldar WEB. Por tanto, no hay archivos que afirmar como creados/no vacíos. No se creó ningún archivo vacío como sustituto del respaldo.
+
+### Estado de cambios
+
+- Migración `20261129005952_document_product_catalog_cost.sql`: **PENDIENTE** en LOCAL habitual y WEB; no se ejecutó `migration up`, `db push` ni SQL DDL.
+- Prueba pgTAP de 25 aserciones: **BLOQUEADA**, 0 ejecutadas en esta sesión.
+- Los cuatro costos Redragon y su estado de catálogo no se modificaron; Logitech, FIFO, historial FIFO y datos comerciales tampoco se tocaron.
+- No se hicieron revisiones de producto por MCP/service_role ni por SQL; la escritura exige al usuario propietario autenticado tras validar la migración.
+- La comparación anterior de 28 tablas y la validación de tabla 29 (`inventory_cost_layer_reviews`, cuatro filas alineadas) permanecen como evidencia previa; no se reimportó ni alteró ninguna tabla.
+
+### Para reanudar sin repetir fases aprobadas
+
+En la misma sesión de Windows desde la que se ejecutará la CLI: confirmar `docker info`, `supabase status`, `supabase migration list --remote --workdir .` y que `54322` responde; después crear y verificar los dumps completos de LOCAL y WEB fuera del repositorio. Con esos respaldos válidos se puede ejecutar únicamente la suite nueva en el stack local de pruebas, aplicar la migración pendiente a LOCAL, validar allí, ejecutar `supabase db push --dry-run --remote --workdir .`, inspeccionar el SQL y solo entonces aplicar a WEB. La documentación de producto deberá hacerse mediante `review_product_catalog_cost` con sesión autenticada del propietario y verificarse en ambos entornos.
+## Registro de costos de catálogo Redragon (2026-11-28)
+
+**Estado: BLOQUEADO por autenticación del propietario en LOCAL.** Se cumplió el orden de operación y no se ejecutó ninguna RPC de revisión.
+
+- Migración `20261129005952_document_product_catalog_cost.sql`: ya aplicada y verificada en LOCAL y WEB en la fase anterior; no se repitió.
+- Respaldos: existentes y verificados en `C:\Users\daniv\AppData\Local\Temp\elite-gamma-manager-db-backups-5444f166efbc48aa98c75b4f1ff453b3`; no se repitieron.
+- Firma inspeccionada: `review_product_catalog_cost(p_business_id uuid, p_product_id uuid, p_evidence_source text, p_justification text) RETURNS uuid`; el estado `documented` se fija dentro de la RPC. El formulario usa esa RPC y guarda fuente/justificación en `product_cost_reviews`.
+- Alternativa Node efímera creada fuera del repositorio con `@supabase/supabase-js`, claves públicas independientes para LOCAL/WEB, autenticación con `signInWithPassword`, prevalidación de ambos entornos y verificación por producto. La autenticación local falló (`LOCAL_OWNER_AUTH_FAILED`); el script se detuvo antes de autenticarse en WEB, precargar productos o ejecutar RPCs.
+- Reporte parcial sin credenciales: `C:\Users\daniv\AppData\Local\Temp\egm-product-cost-review-67ac1f9c6a9248d79cae6738eda06f3d\result.json` (0 revisiones locales, 0 web). Los archivos `.mjs` y `.ps1` temporales fueron eliminados.
+- Comprobación final read-only en ambos entornos: los cuatro UUID siguen con costos S/ 106.47, S/ 136.89, S/ 136.89 y S/ 190.13; todos permanecen `pending_review`; `product_cost_reviews` tiene 0 filas para esos productos. Sin cambios a precios, FIFO ni inventario.
+
+Para reanudar se necesita una autenticación válida del propietario en LOCAL. Esta ejecución se detiene aquí, conforme a la instrucción de no continuar cuando falle la autenticación; no se reintentaron credenciales y no hay revisiones que puedan duplicarse.
+## Cierre de documentación de costos de catálogo Redragon (2026-11-28)
+
+**Estado: CORREGIDA Y VERIFICADA en LOCAL y WEB.** No se repitieron migraciones ni pruebas pgTAP/FIFO ya aprobadas.
+
+### Identidad y autenticación
+
+- Consultas read-only a `auth.users` confirmaron que el propietario existe en ambos entornos con el mismo UUID `00ad8560-5fc7-4509-a278-a26e401dbc00` y es `businesses.owner_id` del negocio `1d5d81ea-fabc-4eea-b739-91c081c3cec6`.
+- Se usó el correo exacto de Auth LOCAL. La contraseña se solicitó en una ventana PowerShell mediante `Read-Host -AsSecureString`; una autenticación `signInWithPassword` local tuvo éxito. La misma contraseña autenticó el cliente WEB antes de realizar escrituras.
+- Clientes independientes `@supabase/supabase-js` utilizaron las claves públicas de `.env.development.local` y `.env.local`; no se usó `service_role`. Contraseñas y claves no se escribieron en archivos ni se imprimieron.
+
+### Operaciones autenticadas
+
+- RPC ejecutada: `review_product_catalog_cost(p_business_id, p_product_id, p_evidence_source, p_justification)`. El estado `documented` lo fija la función SQL; no se pasó ni asignó `verified`.
+- Orden cumplido: LOCAL (4 operaciones, cada una verificada) y después WEB (4 operaciones, cada una verificada). Antes de cada RPC se comprobó `pending_review`, importe esperado y ausencia de historial previo. No se duplicaron eventos.
+- Costos conservados: Shiva negro S/ 106.47; Kumara negro + keycaps S/ 136.89; Kumara blanco + keycaps S/ 136.89; Combo Kumara + Griffin S/ 190.13.
+- Fuente registrada: `Control_Empresa_Gerson(4).xlsx — hoja Inventario`.
+- Justificación idéntica en ambos entornos: “Costo histórico tomado de Control_Empresa_Gerson(4).xlsx, hoja Inventario. Se utiliza como costo interno documentado de apertura. No se dispone de la factura original y no se afirma verificación documental de la compra.”
+
+### Verificación final
+
+- Consulta estructural read-only mediante `supabase db query --read-only --file <final-readonly-verification.sql>`: exit code 0 en LOCAL y WEB.
+- Ambos lados: 4 productos, 4 historiales, un evento por producto; todos documentados; costos anterior/nuevo iguales al importe esperado; transición `pending_review → documented`; la fuente, justificación y UUID del revisor coinciden. UUIDs de productos y negocio coinciden.
+- Los importes de catálogo no cambiaron. No se modificaron precios de venta, FIFO, inventario ni otras tablas comerciales.
+- Reporte de ejecución sin credenciales conservado en `%TEMP%\egm-catalog-review-ebaaf69979124e64a53bef91cd61d5f7\result.json`. Scripts Node/PowerShell y SQL temporal eliminados; la ventana PowerShell de esta operación fue cerrada.
+
+Archivos versionados modificados en esta fase: `AUDIT_STATUS.md` únicamente.
+
+## Gráfica de ventas del dashboard (2026-11-28)
+
+**Estado: CORREGIDA SIN VALIDACIÓN VISUAL COMPLETA.**
+
+- Se añadió `src/components/sales-overview-chart.tsx` con SVG responsivo, períodos de mes actual/7/30/90 días/año, tooltip accesible, PEN, tema claro/oscuro, estado vacío y respeto a `prefers-reduced-motion`.
+- `src/lib/sales-overview.ts` centraliza los rangos, inclusión de estados y agregación diaria. `src/app/page.tsx` obtiene una serie paginada desde Supabase con el cliente autenticado/RLS y reutiliza esos datos para el KPI “Ventas registradas este mes” y la gráfica mensual. Cambiar período consulta solo ventas; no recarga los demás módulos.
+- Regla heredada del KPI: usa `sale_date` e importe `total_amount`; excluye `draft` y `cancelled`, sin filtrar por cobros confirmados. No genera ventas ficticias.
+- Comprobación auxiliar aislada ejecutada con Node 26: mes vacío con 30 días en cero y total S/ 0.00; borradores/canceladas excluidas; KPI/gráfica de control iguales en S/ 243.36 para dos ventas; rango de 7 días correcto. No se insertaron ni modificaron datos comerciales.
+- `npx.cmd tsc --noEmit`: PASS. `npm.cmd run lint`: PASS. `npm.cmd run build`: PASS.
+- No se ejecutó una prueba de navegador con sesión Supabase ni una medición real de viewport móvil en esta fase; el layout responsive se verificó estáticamente y la coincidencia mensual se validó con la utilidad compartida y datos de control, no con el dataset operativo.

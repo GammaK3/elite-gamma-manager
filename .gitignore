@@ -46,3 +46,16 @@ next-env.d.ts
 /elite-gamma-manager-source.zip
 /supabase/**/*.bak
 /supabase/**/*backup_*
+
+# Local backups, exports, temporary files, and Docker credentials
+*.bak
+backup_*
+*_backup.sql
+*_backup_*.sql
+*.backup.sql
+*.sql.bak
+*.dump
+*.tmp
+*.tmp.*
+*.temp
+**/.docker/

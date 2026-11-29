@@ -10,14 +10,16 @@ export async function GET(request: NextRequest) {
 
   const tokenHash = searchParams.get("token_hash");
   const type = searchParams.get("type");
-  const next = searchParams.get("next") ?? "/";
-  const safeNext = safeRedirectPath(next, request.nextUrl.origin);
+  const recovery = type === "recovery";
+  const defaultNext = recovery ? "/restablecer-contrasena" : "/";
+  const next = searchParams.get("next") ?? defaultNext;
+  const safeNext = safeRedirectPath(next, request.nextUrl.origin, defaultNext);
 
   // Detectar errores devueltos por Supabase.
   const authError = searchParams.get("error_code");
 
   if (authError) {
-    redirect("/login?error=expired_link");
+    redirect(recovery ? "/forgot-password?error=expired_link" : "/login?error=invalid_link");
   }
 
   // Validar el token.
@@ -25,7 +27,7 @@ export async function GET(request: NextRequest) {
     !tokenHash ||
     (type !== "invite" && type !== "recovery")
   ) {
-    redirect("/login?error=invalid_link");
+    redirect(recovery ? "/forgot-password?error=invalid_link" : "/login?error=invalid_link");
   }
 
   const supabase = await createClient();
@@ -36,7 +38,7 @@ export async function GET(request: NextRequest) {
   });
 
   if (error) {
-    redirect("/login?error=verification_failed");
+    redirect(recovery ? "/forgot-password?error=expired_link" : "/login?error=verification_failed");
   }
 
   // La sesión queda guardada en las cookies.

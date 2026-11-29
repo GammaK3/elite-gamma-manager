@@ -61,6 +61,7 @@ export async function updateSession(request: NextRequest) {
   const publicPaths = [
     "/login",
     "/forgot-password",
+    "/restablecer-contrasena",
     "/set-password",
     "/auth/confirm",
     "/auth/callback",

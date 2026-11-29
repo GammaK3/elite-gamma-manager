@@ -173,6 +173,48 @@ type Tables = Replace<GeneratedTables, {
     };
     Relationships: [];
   };
+  product_cost_reviews: {
+    Row: {
+      id: string;
+      business_id: string;
+      product_id: string;
+      reviewed_by: string;
+      reviewed_at: string;
+      previous_cost_price: number;
+      new_cost_price: number;
+      previous_cost_status: "pending_review";
+      new_cost_status: "documented";
+      evidence_source: string;
+      justification: string;
+    };
+    Insert: {
+      id?: string;
+      business_id: string;
+      product_id: string;
+      reviewed_by: string;
+      reviewed_at?: string;
+      previous_cost_price: number;
+      new_cost_price: number;
+      previous_cost_status: "pending_review";
+      new_cost_status: "documented";
+      evidence_source: string;
+      justification: string;
+    };
+    Update: {
+      id?: string;
+      business_id?: string;
+      product_id?: string;
+      reviewed_by?: string;
+      reviewed_at?: string;
+      previous_cost_price?: number;
+      new_cost_price?: number;
+      previous_cost_status?: "pending_review";
+      new_cost_status?: "documented";
+      evidence_source?: string;
+      justification?: string;
+    };
+    Relationships: [];
+  };
 }>;
 
 type Views = Replace<GeneratedViews, {
@@ -287,6 +329,15 @@ type Functions = Replace<GeneratedFunctions, {
       p_justification: string;
     };
     Returns: undefined;
+  };
+  review_product_catalog_cost: {
+    Args: {
+      p_business_id: string;
+      p_product_id: string;
+      p_evidence_source: string;
+      p_justification: string;
+    };
+    Returns: string;
   };
   register_sale_return: {
     Args: {
